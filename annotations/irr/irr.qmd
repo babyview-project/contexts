@@ -7,7 +7,9 @@ format:
     toc-depth: 2
     code-fold: true
     embed-resources: true
-    fig-format: svg
+knitr:
+  opts_chunk:
+    dev: svglite   # vector figures: sharp at any zoom
 execute:
   warning: false
   message: false
@@ -15,15 +17,27 @@ params:
   collapse_playing: false    # merge the "playing with …" activities into "playing" (IRR and attention checks only)
   min_overlap: 10            # minimum shared clips for a coder pair's Cohen's κ
   first_attempt_only: false  # gold standard difficulty: first practice attempt only
+  model_answers: "probability"       # model confusion matrices: "top" (each clip goes to the model's top label) or "probability" (spread by its probabilities)
+  raw_dir: "/data2/tsepuri/vlm_label_scoring/rankings/out"   # rankings: node14 scoring outputs; if present, data/models/rankings.csv.gz is rebuilt from them
+  n_boot: 1000                                               # rankings: bootstrap resamples of clips
+  posthoc_threshold: 0.10                                    # rankings: "ranked afterwards" candidates are labels the no-ranking prompt gave more than this
+  detection_threshold: 0.1   # models vs. coders: a label the model gives more than this probability counts as detected
+  confusion_order: "cluster"  # confusion matrices: "cluster" (hierarchical clustering on confusability) or "frequency" (most chosen first)
+  confusion_cluster_on: "proportion"  # with confusion_order "cluster": cluster on row proportions ("proportion") or counts ("count")
+  similarity_all: false      # human vs. model confusion similarity: true adds the coder × model (top, probabilities), model two-halves and model vs. model comparisons
 ---
 
 ```{r setup}
 source("helpers.R")
+options(confusion_order = params$confusion_order, confusion_cluster_on = params$confusion_cluster_on)
 
 ann <- read_csv("data/annotations.csv", col_types = cols(isTraining = "l", isAttentionCheck = "l", attemptNumber = "i"))
 attempts <- read_csv("data/training_attempts.csv")
 gold <- read_csv("data/gold_standards.csv", na = character(), col_types = cols(disabled = "l"))
 checks <- read_csv("data/attention_checks.csv")
+# Written by newer runs of export_main_v1.py; the timing section uses them when present
+users <- if (file.exists("data/users.csv")) read_csv("data/users.csv", show_col_types = FALSE) else NULL
+assignments <- if (file.exists("data/assignments.csv")) read_csv("data/assignments.csv", show_col_types = FALSE) else NULL
 
 coarse <- function(x) if (params$collapse_playing) if_else(str_starts(x, "playing"), "playing", x) else x
 ann <- mutate(ann, activity = coarse(primaryActivity))
@@ -56,17 +70,118 @@ main |>
   knitr::kable(digits = 1)
 ```
 
-```{r coverage-coders}
-main |>
-  summarise(clips = n_distinct(videoFilename), last_annotation = max(updatedAt), .by = c(taskType, annotatorName)) |>
-  arrange(taskType, desc(clips)) |>
+# Attention checks
+```{r attention}
+ann |>
+  filter(isAttentionCheck) |>
+  inner_join(checks, by = c("taskType", "videoFilename")) |>
+  mutate(passed = activity == expected_activity) |>
+  summarise(checks = n(), passed = sum(passed), .by = c(taskType, annotatorName)) |>
+  arrange(taskType, passed) |>
   rename(task = taskType, coder = annotatorName) |>
   show_table()
 ```
+Including all participants since they passed at least 1 of 2 attention checks.
+
+# Timing and order effects
+
+The timestamps are: each saved answer (`updatedAt`, the last save if a coder went back), each practice attempt (`createdAt`), and, from newer exports, each coder's first login (`data/users.csv`) and when they first opened the main task, with the order their clips were shown in (`data/assignments.csv`). Practice answers are saved together when an attempt is submitted, so practice clips can't be timed one by one.
+
+- **Instructions + first practice**: first login to the first practice submission. It covers reading the instructions and doing the first practice set; the two can't be separated. `r if (is.null(users)) "*Not in this render: re-run export_main_v1.py to get data/users.csv.*" else ""`
+- **Practice to pass**: first practice submission to the passing one (0 for coders who passed on the first try).
+- **Main task**: from opening the main task (the passing practice attempt when `data/assignments.csv` is missing) to the last main answer, including the attention checks and any breaks.
+- **Seconds per clip**: time since the coder's previous answer (the first main clip counts from the start of the main task). The median is used because of breaks (the longest gap is over an hour).
+
+Coders who finished all 50 main clips:
+
+```{r timing}
+passed_at <- attempts |> filter(passed) |> summarise(passed_at = min(createdAt), .by = c(annotatorName, taskType))
+first_attempt <- attempts |> summarise(first_attempt_at = min(createdAt), attempts = n(), .by = c(annotatorName, taskType))
+phases <- ann |>
+  filter(!isTraining) |>
+  summarise(main_clips = sum(!isAttentionCheck), last_main = max(updatedAt), .by = c(annotatorName, taskType)) |>
+  inner_join(passed_at, by = c("annotatorName", "taskType")) |>
+  left_join(first_attempt, by = c("annotatorName", "taskType")) |>
+  mutate(practice_to_pass_min = as.numeric(passed_at - first_attempt_at, units = "mins"),
+         main_start = passed_at)
+if (!is.null(assignments)) phases <- phases |>
+  left_join(distinct(assignments, annotatorName, taskType, assignedAt), by = c("annotatorName", "taskType")) |>
+  mutate(main_start = coalesce(assignedAt, passed_at))
+phases <- mutate(phases, main_task_min = as.numeric(last_main - main_start, units = "mins"))
+if (!is.null(users)) phases <- phases |>
+  left_join(users, by = "annotatorName") |>
+  mutate(instructions_and_first_practice_min = as.numeric(first_attempt_at - firstLoginAt, units = "mins"))
+started <- attempts |> distinct(annotatorName, taskType) |> count(taskType, name = "started_practice")
+phases |>
+  filter(main_clips == 50) |>
+  summarise(coders = n(),
+            median_instructions_and_first_practice_min = if (is.null(users)) NA_real_ else median(instructions_and_first_practice_min, na.rm = TRUE),
+            median_practice_attempts = median(attempts), median_practice_to_pass_min = median(practice_to_pass_min),
+            median_main_task_min = median(main_task_min), main_task_min_range = sprintf("%.0f–%.0f", min(main_task_min), max(main_task_min)),
+            .by = taskType) |>
+  left_join(started, by = "taskType") |>
+  relocate(started_practice, .after = taskType) |>
+  rename(task = taskType, finished_main = coders) |>
+  arrange(task) |>
+  knitr::kable(digits = 1)
+```
+
+**Order effects.** Each coder saw their clips in a different random order (the same clip's position varies by about 15 places across coders), so position isn't confounded with which clips came early. For each main clip (attention checks left out), position is where it came in the coder's assigned order (`data/assignments.csv`), or its rank in the coder's save order when that file is missing (this render: `r if (is.null(assignments)) "save order" else "assigned order"`). **Agreement** is the share of the other coders on the clip who chose the same primary activity; **low-ranked** is the share of answers that are walking, crawling, being moved around, looking around, "other" or "no activity". The table gives the per-clip change from position 1 to 50 from a regression on position: seconds per clip as $\log$ seconds with a separate intercept per coder, the other two as logistic regressions (standard errors ignore that answers share clips and coders, so read the p-values loosely).
+
+```{r order-effects}
+#| fig-width: 10
+#| fig-height: 6
+low_ranked <- c("walking", "crawling", "being moved around", "looking around", "other", "no activity")
+order_d <- ann |>
+  filter(!isTraining) |>
+  left_join(select(phases, annotatorName, taskType, main_start), by = c("annotatorName", "taskType")) |>
+  arrange(annotatorName, updatedAt) |>
+  mutate(position = row_number(), sec = as.numeric(updatedAt - lag(updatedAt, default = first(main_start)), units = "secs"),
+         .by = c(annotatorName, taskType)) |>
+  filter(!isAttentionCheck)
+# Position in the order the clips were shown, when the assignments were exported
+if (!is.null(assignments)) order_d <- order_d |>
+  select(-position) |>
+  inner_join(select(assignments, annotatorName, taskType, videoFilename, position), by = c("annotatorName", "taskType", "videoFilename"))
+order_d <- order_d |>
+  mutate(k = n(), .by = c(taskType, videoFilename)) |>
+  mutate(same = n(), .by = c(taskType, videoFilename, activity)) |>
+  filter(k >= 2) |>
+  mutate(agreement = (same - 1) / (k - 1), low = primaryActivity %in% low_ranked,
+         block = cut(position, c(0, 10, 20, 30, 40, Inf), labels = c("1–10", "11–20", "21–30", "31–40", "41+")))
+order_metrics <- c(median_sec = "Seconds per clip (median)", agreement = "Agreement with the other coders", low = "Share low-ranked")
+order_d |>
+  summarise(median_sec = median(sec), agreement = mean(agreement), low = mean(low), .by = c(taskType, block)) |>
+  pivot_longer(names(order_metrics), names_to = "metric") |>
+  mutate(metric = factor(order_metrics[metric], order_metrics)) |>
+  ggplot(aes(block, value, color = taskType, group = taskType)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  facet_wrap(~metric, scales = "free_y", ncol = 1) +
+  scale_color_manual(values = TASK_COLORS) +
+  labs(x = "Position in the coder's main clips", y = NULL, color = NULL) +
+  theme_irr()
+
+order_fit <- map_dfr(TASKS, \(t) {
+  d <- filter(order_d, taskType == t)
+  sec_fit <- summary(lm(log(sec) ~ position + annotatorName, d))$coefficients["position", ]
+  agree_fit <- summary(glm(cbind(same - 1, k - same) ~ position, binomial, d))$coefficients["position", ]
+  low_fit <- summary(glm(low ~ position, binomial, d))$coefficients["position", ]
+  at <- \(fit, x) plogis(qlogis(mean(x)) + fit[["Estimate"]] * c(-24.5, 24.5))
+  tibble(task = t,
+         metric = order_metrics,
+         `position 1` = c(exp(log(median(d$sec)) - 24.5 * sec_fit[["Estimate"]]), at(agree_fit, d$agreement)[1], at(low_fit, d$low)[1]),
+         `position 50` = c(exp(log(median(d$sec)) + 24.5 * sec_fit[["Estimate"]]), at(agree_fit, d$agreement)[2], at(low_fit, d$low)[2]),
+         p = c(sec_fit[[4]], agree_fit[[4]], low_fit[[4]]))
+})
+order_fit |> mutate(p = format.pval(p, digits = 2, eps = 1e-4)) |> knitr::kable(digits = 3)
+```
+
+Coders speed up over the task, but their answers don't change: agreement with the other coders and the share of low-ranked labels stay flat from the first clips to the last.
 
 # Inter-rater reliability
 
-- **Krippendorff's α** (nominal) uses every clip with at least 2 raters. It handles a different set of coders on each clip. The 95% CI comes from a bootstrap over clips.
+- **Krippendorff's α** uses all 200 clips. 95% CI comes from a bootstrap over clips with replacement
 - **Pairwise agreement** is raw agreement between coders on the same clip.
 - **Mean pairwise κ** averages Cohen's κ over coder pairs that share at least `r params$min_overlap` clips.
 
@@ -79,19 +194,18 @@ by_task_field(\(t, f) {
   ci <- bootstrap_alpha(n)
   k <- filter(kappas, task == t, field == FIELDS[[f]])
   tibble(clips = nrow(n), krippendorff_alpha = kripp_alpha(n), alpha_95ci = sprintf("[%.2f, %.2f]", ci[1], ci[2]),
-         pairwise_agreement = pairwise_agreement(n), mean_pairwise_kappa = mean(k$kappa, na.rm = TRUE),
-         coder_pairs = nrow(k))
+         pairwise_agreement = pairwise_agreement(n), mean_pairwise_kappa = mean(k$kappa, na.rm = TRUE))
 }) |>
   knitr::kable(digits = 3)
 ```
 
 ## α vs. number of clips
 
-**Random clips** (solid): for each subset size, α is recomputed on 200 random subsets of the clips with ≥2 raters. The line is the median and the band covers the middle 95%. Once the band is narrow and the line is flat, adding clips won't change α much. The band shrinks to a point at the full set by construction.
+Random clips (solid): for each subset size, α is recomputed on 200 random subsets of the clips with ≥2 raters. The line is the median and the band covers the middle 95%. Once the band is narrow and the line is flat, adding clips won't change α much. The band shrinks to a point at the full set by construction.
 
-**Best clips first** (dashed): clips are ranked by starting from all of them and repeatedly dropping the one whose removal raises α most, then adding them back in reverse. This is the highest α you can get from that many clips, so it's a diagnostic for which clips pull α down, not an estimate of reliability. Clips at the bottom of the ranking are worth re-watching or tightening the label definitions for.
+Best clips first (dashed): clips are ranked by starting from all of them and repeatedly dropping the one whose removal raises α most, then adding them back in reverse. 
 
-Dashed gray lines mark Krippendorff's 0.667 (tentative) and 0.80 (reliable) thresholds.
+Dashed gray lines mark the threshold for detections to be considered to have moderate agreement (0.667) and reliable agreement (0.80)
 
 ```{r alpha-curve}
 #| fig-width: 10
@@ -117,14 +231,6 @@ Clip ranking, best first:
 
 ```{r alpha-ranking}
 show_table(orders)
-```
-
-## Agreement by label
-
-Specific agreement: when one coder chooses a label, the share of the other coders on that clip who chose it too. Labels with low agreement are the ones coders confuse.
-
-```{r specific}
-by_task_field(\(t, f) specific_agreement(counts[[t]][[f]])) |> show_table()
 ```
 
 ## By coder
@@ -154,12 +260,6 @@ coder_agreement |>
   show_table()
 ```
 
-Pairwise κ for every coder pair with at least `r params$min_overlap` shared clips:
-
-```{r pair-kappas}
-show_table(kappas)
-```
-
 ## Most contested main clips
 
 Sorted by the share of raters who chose the most common activity, lowest first.
@@ -181,11 +281,7 @@ main |>
 
 # Gold standard difficulty
 
-Each practice answer is compared with the current gold label in `gold_standards.csv`.
-
-- A gold label edited after coders answered is graded with the new label, so this can differ from what coders were shown.
-- "Correct" requires both the activity and the interaction answer to match, as on the site.
-- Grading uses the raw activity labels; the "collapse playing" setting only applies to IRR.
+Each practice answer is compared with the current gold label in `gold_standards.csv`. "Correct" requires both the activity and the interaction answer to match.
 
 ```{r gold}
 graded <- ann |>
@@ -206,7 +302,7 @@ practice |>
   knitr::kable(digits = 2)
 ```
 
-Answers without a gold row are for clips that are no longer gold rows for that task in `gold_standards.csv`. They are left out.
+Some clips were removed after piloting if they were too confusable and are not included in this table.
 
 ## Hardest gold clips
 
@@ -225,17 +321,6 @@ practice |>
             pa_reasoning = first(pa_reasoning), ai_reasoning = first(ai_reasoning),
             .by = c(taskType, videoFilename)) |>
   arrange(taskType, correct, activity_correct, desc(responses)) |>
-  rename(task = taskType) |>
-  show_table(digits = 2)
-```
-
-## By gold activity
-
-```{r gold-labels}
-practice |>
-  summarise(clips = n_distinct(videoFilename), responses = n(), activity_correct = mean(activity_correct),
-            correct = mean(correct), .by = c(taskType, gold_activity)) |>
-  arrange(taskType, activity_correct) |>
   rename(task = taskType) |>
   show_table(digits = 2)
 ```
@@ -271,19 +356,6 @@ attempts |>
 
 per_coder |>
   arrange(taskType, desc(attempts)) |>
-  rename(task = taskType, coder = annotatorName) |>
-  show_table()
-```
-
-## Attention checks
-
-```{r attention}
-ann |>
-  filter(isAttentionCheck) |>
-  inner_join(checks, by = c("taskType", "videoFilename")) |>
-  mutate(passed = activity == coarse(expected_activity)) |>
-  summarise(checks = n(), passed = sum(passed), .by = c(taskType, annotatorName)) |>
-  arrange(taskType, passed) |>
   rename(task = taskType, coder = annotatorName) |>
   show_table()
 ```
@@ -334,16 +406,16 @@ crossings |> select(-alpha_at) |> knitr::kable(digits = 3)
 
 ## Split-half check: how much of the best-first curve is luck?
 
-For each clip, its coders are randomly split into a **ranking half** (3 coders, or 2 when the clip has 4) and a **held-out half** (the other 2). Clips are ranked with `best_order` using the ranking half only, and α over the top $k$ clips is computed on each half. This is repeated over 5 random splits and the lines are the mean.
+For each clip, coders are randomly split into a **ranking half** (3 coders, or 2 when the clip has 4) and a **held-out half** (the other 2). Clips are ranked with `best_order` using the ranking half only, and α over the top $k$ clips is computed on each half. This is repeated over 50 random splits.
 
 - **Ranking half** (solid) is optimistic, like the curve above: it's the data the ranking was chosen on.
-- **Held-out half** (dashed) is what fresh coders on the same top $k$ clips would give. The gap between the lines is the regression to the mean.
+- **Held-out half** (dashed) is what fresh coders on the same top $k$ clips would give. The gap is the regression to the mean.
 - At all clips the order doesn't matter, so both lines end at the ordinary α (up to split noise).
 
 ```{r split-half}
 #| fig-width: 10
 #| fig-height: 4
-split <- by_task_field(\(t, f) map_dfr(0:4, \(s) split_curves(mains[[t]], f, s)) |>
+split <- by_task_field(\(t, f) map_dfr(0:49, \(s) split_curves(mains[[t]], f, s)) |>
   summarise(across(everything(), mean), .by = rank))
 
 split |>
@@ -368,7 +440,7 @@ split |>
 
 # Consensus clips
 
-A main clip has **consensus** when at least 80% of its coders chose the same primary activity: 4 or 5 of 5, or 4 of 4 (some see clips have only 4 coders). The bars show, for each activity, the share of all main clips with consensus on that activity, so a panel's bars add up to the consensus rate in its title. The table also gives each activity's share of the consensus clips. It follows the "collapse playing" setting.
+A main clip has **consensus** when at least 80% of its coders chose the same primary activity: 4 or 5 of 5, or 4 of 4 (some see clips have only 4 coders). The bars show, for each activity, its proportion of the task's consensus clips, so each panel's bars add up to 1. The number on each bar is how many consensus clips have that activity. Activities are ordered by their proportion in do (ties by see). It follows the "collapse playing" setting.
 
 ```{r consensus}
 #| fig-width: 10
@@ -379,28 +451,31 @@ consensus <- main |>
   mutate(share = n / sum(n), .by = c(taskType, videoFilename)) |>
   filter(share >= 0.8) |>
   count(task = taskType, clips, activity, name = "consensus_clips") |>
-  mutate(share_of_all_clips = consensus_clips / clips,
-         share_of_consensus_clips = consensus_clips / sum(consensus_clips), .by = task)
+  mutate(proportion_of_consensus_clips = consensus_clips / sum(consensus_clips), .by = task)
 titles <- consensus |>
   summarise(n = sum(consensus_clips), total = first(clips), .by = task) |>
-  mutate(title = sprintf("%s: %d of %d clips (%.0f%%) have consensus", task, n, total, 100 * n / total))
+  mutate(title = sprintf("%s: %d of %d clips: %.2f have consensus", task, n, total, n / total))
+# Order activities by their proportion in do, ties broken by see
+activity_order <- consensus |>
+  select(task, activity, proportion_of_consensus_clips) |>
+  pivot_wider(names_from = task, values_from = proportion_of_consensus_clips, values_fill = 0) |>
+  arrange(do, see) |>
+  pull(activity)
 
 consensus |>
-  complete(task, activity, fill = list(share_of_all_clips = 0)) |>
+  complete(task, activity, fill = list(consensus_clips = 0, proportion_of_consensus_clips = 0)) |>
   left_join(select(titles, task, title), by = "task") |>
-  mutate(activity = fct_reorder(activity, share_of_all_clips, sum)) |>
-  ggplot(aes(share_of_all_clips, activity, fill = task)) +
+  mutate(activity = factor(activity, activity_order)) |>
+  ggplot(aes(proportion_of_consensus_clips, activity, fill = task)) +
   geom_col(width = 0.7) +
-  geom_text(aes(label = if_else(share_of_all_clips > 0, sprintf(if_else(share_of_all_clips < 0.01, "%.1f%%", "%.0f%%"), 100 * share_of_all_clips), "")),
-            hjust = -0.15, size = 2.6, color = "#3b3b38") +
+  geom_text(aes(label = if_else(consensus_clips > 0, as.character(consensus_clips), "")),
+            hjust = -0.25, size = 2.6, color = "#3b3b38") +
   facet_wrap(~title) +
   scale_fill_manual(values = TASK_COLORS, guide = "none") +
-  scale_x_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.12))) +
-  labs(x = "Share of all main clips", y = NULL) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(x = "Proportion of the task's consensus clips (label: number of clips)", y = NULL) +
   theme_irr() +
   theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(color = GRID, linewidth = 0.4))
-
-consensus |> select(-clips) |> arrange(task, desc(consensus_clips)) |> show_table(page_length = 20)
 ```
 
 # Confusion matrices
@@ -411,19 +486,13 @@ $$o_{ij} = \sum_u \frac{n_{ui}\,(n_{uj} - [i=j])}{m_u - 1}$$
 
 It is symmetric, so "coder A" and "coder B" are interchangeable. It is the matrix Krippendorff's α is built from.
 
-For **do vs. see**, every do coder on a clip is paired with every see coder on that clip, and each clip is weighted 1:
-
-$$c_{ij} = \sum_u \frac{n^{\text{do}}_{ui}}{m^{\text{do}}_u}\cdot\frac{n^{\text{see}}_{uj}}{m^{\text{see}}_u}$$
-
-Rows are do labels and columns are see labels. The two tasks share most labels. *being moved around* and *looking around* exist only in do, and *conversing* only in see.
-
 Three views of either matrix $M$:
 
 - **Counts** are $M_{ij}$.
 - **Row proportions** are $M_{ij} / \sum_k M_{ik}$: when the row coder says $i$, how often the column coder says $j$.
 - **PMI** is $\log_2 \frac{M_{ij}\, M_{\cdot\cdot}}{M_{i\cdot}\, M_{\cdot j}}$: above 0 means the pair co-occurs more than the label frequencies predict. Empty cells are left blank.
 
-Labels are ordered by how often they were chosen, the same on both axes, so agreement sits on the diagonal.
+Labels are in the same order on both axes, so agreement sits on the diagonal. With `confusion_order: "cluster"` (this render: `r params$confusion_order`) the order comes from hierarchical clustering (average linkage) on how often each pair of labels is confused. By default (`confusion_cluster_on: "proportion"`) that is the row proportions averaged over both directions, $(p_{ij} + p_{ji}) / 2$ with $p_{ij} = c_{ij} / \sum_k c_{ik}$: how often an answer of $i$ goes to $j$. With `"count"` it is $(c_{ij} + c_{ji}) / \sqrt{t_i t_j}$ with $t_i$ label $i$'s total. Either way, labels coders mix up sit next to each other and show up as blocks off the diagonal. Within each merge, the more often chosen group comes first. `"frequency"` orders labels by how often they were chosen instead.
 
 ```{r confusion}
 #| results: asis
@@ -446,18 +515,6 @@ for (src in names(sources)) {
 ```
 
 # Doing vs. seeing: do the two tasks agree?
-
-Whether anyone is interacting with the child doesn't depend on the task, so a do coder and a see coder should agree on it as often as two coders on the same task. Primary activity is expected to differ more, because the label sets and the question differ.
-
-For a matrix $M$ with proportions $p_{ij} = M_{ij}/M_{\cdot\cdot}$:
-
-$$p_o = \sum_i p_{ii}, \qquad p_e = \sum_i p_{i\cdot}\,p_{\cdot i}, \qquad \kappa = \frac{p_o - p_e}{1 - p_e}$$
-
-- **Within do / within see** use the coincidence matrix. There, κ equals Krippendorff's α up to its $n/(n-1)$ small-sample correction.
-- **Do × see** uses $c_{ij}$, with chance from each task's own label frequencies. A do coder and a see coder are never the same person, as within a task.
-- **Do × see − within** is the cross-task κ minus the mean of the two within-task κs. If the tasks measure the same thing, it should be about 0.
-- The 95% CIs bootstrap over clips (1000 draws), resampling the same clips for every row so the difference has a valid CI.
-- **Control:** pairing each clip's do coders with a random other clip's see coders should give κ ≈ 0.
 
 ```{r cross-kappa}
 p_o <- function(m) sum(diag(m)) / sum(m)
@@ -490,8 +547,6 @@ map_dfr(names(FIELDS), \(f) {
 
 Each point is a clip: the share of its do coders (x) and see coders (y) who answered *yes*. Point area shows how many clips share a position.
 
-**Acceptance criterion:** if the tasks measure the same thing, clips fall along the diagonal, with no more spread off it than within-task disagreement explains. A cloud shifted to one side of the diagonal means one task says *yes* more often. Clips in the off-diagonal corners (do unanimous one way, see unanimous the other) are worth re-watching.
-
 ```{r interacting-scatter}
 #| fig-width: 5
 #| fig-height: 5
@@ -500,7 +555,7 @@ share <- tibble(do = a$do[, "yes"] / rowSums(a$do), see = a$see[, "yes"] / rowSu
 
 ggplot(count(share, do = round(do, 3), see = round(see, 3), name = "clips"), aes(do, see)) +
   geom_abline(color = REF, linetype = "dashed", linewidth = 0.4) +
-  geom_point(aes(size = clips), color = "#2a78d6", alpha = 0.75) +
+  geom_point(aes(size = clips), color = CAT[1], alpha = 0.75) +
   scale_size_area(max_size = 12) +
   coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
   labs(x = "Do coders saying yes", y = "See coders saying yes", size = "Clips",
@@ -512,7 +567,7 @@ ggplot(count(share, do = round(do, 3), see = round(see, 3), name = "clips"), aes
 
 ## Clips where do and see disagree most
 
-Sorted by the share of do × see coder pairs on the clip that agree, lowest first.
+Sorted by the share of do × see coder pairs on the clip that agree, lowest first. Some coders probably did not encoded/forgot that they need to be coding whether the chid with the camera on is interacting and not other people in view.
 
 ```{r cross-clips}
 map_dfr(names(FIELDS), \(f) {
@@ -529,23 +584,24 @@ map_dfr(names(FIELDS), \(f) {
 
 # Models vs. coders
 
-Three video LLMs labelled every main clip's primary activity for do and see (`inference/vlm_label_scoring.py`). Each model was shown the clip (16 frames), the coders' task description and the label definitions. It scored every label as its whole answer, which gives a probability for each label. Its **prediction** is the most probable label. The models weren't asked whether anyone is interacting, so this section covers primary activity only. It follows the "collapse playing" setting, summing the probabilities of merged labels.
+Labelled every main clip's primary activity for do and see (`inference/vlm_label_scoring.py`). Each model was shown the clip (16 frames, tbd: could change number of frames here?), the coders' task description and the label definitions. It scored every label as its whole answer, which gives a probability for each label, prediction was the most probable label. Haven't collected 'anyone interacting' annotations yet.
 
 Each model is compared with the coders on the same clip, as if it were one more coder. The rows use clips with ≥2 coders.
 
-- **Agreement** is the share of a clip's coders who chose the model's label, averaged over clips. For *coders (each other)* it is the pairwise agreement from the IRR table.
-- **κ** pairs the model with every coder on the clip, each clip weighted 1, with chance from the model's and the coders' label frequencies (like do × see above). For coders it is the within-task κ.
+- **Agreement** is the share of a clip's coders who chose the model's label, averaged over clips.
+- **κ** pairs the model with every coder on the clip, each clip weighted 1, with chance from the model's and the coders' label frequencies.
 - **Plurality match** is the share of clips (with a single most common coder label) where the model chose that label. **Consensus match** is the same for clips where ≥80% of coders agree.
+- **Any coder match** is the share of clips where at least one coder chose the model's label. For *coders (each other)* it is the share of a coder's labels that at least one other coder on the clip also chose.
+- **Consensus above `r params$detection_threshold`** counts every label the model gives more than `r params$detection_threshold` probability as detected: on the consensus clips, it is the share where the consensus label is among them. **Labels above `r params$detection_threshold`** is how many labels that is per clip on average, since a model that spreads its probability detects more labels and matches more easily.
 - **Surprisal** is the mean $-\log_2 p$ of the coders' labels under the model, in bits. Lower is better.
-- **Most frequent label (no video)** is the baseline, explained below.
+- **Most frequent label (no video)** is a baseline which is at 0 κ by default.
 - 95% CIs bootstrap over clips (1000 draws), resampling the same clips for every row.
-
-**What the baseline is.** A baseline is the score a rater gets without doing the task, so a model's numbers only mean something next to it. *Most frequent label (no video)* never looks at a clip. It gives every clip the label coders chose most often for that task, and gives each label its share of all coder answers as its probability. Its agreement is what knowing only which labels are common buys you. κ subtracts that chance level, so the baseline's κ is 0 by construction, and a model's κ above 0 is what it got from the video. The baseline's surprisal is the entropy of the label frequencies: a model with lower surprisal puts more probability on the coders' labels than label frequencies alone would. The other reference row, *coders (each other)*, is the ceiling: how well one person matches the other people on the same clip.
 
 ```{r models}
 #| fig-width: 10
-#| fig-height: 3.4
-models <- list.files("data/models", "\\.csv$", full.names = TRUE) |>
+#| fig-height: 5.5
+# Only the three models' own files: data/models also holds the rankings scoring runs (rankings.csv), which must not be summed in
+models <- file.path("data/models", paste0(names(MODEL_COLORS), ".csv")) |>
   map_dfr(\(f) read_csv(f, show_col_types = FALSE))
 inputs <- map(set_names(TASKS), \(t) model_inputs(mains[[t]], models, t, coarse))
 
@@ -559,7 +615,7 @@ model_stats <- map_dfr(TASKS, \(t) {
   inp <- inputs[[t]]
   rs <- raters(inp)
   rows <- \(x, i) if (is.null(x)) NULL else x[i, , drop = FALSE]
-  stat <- \(i) map(rs, \(r) rater_stats(inp$n[i, , drop = FALSE], rows(r$top, i), rows(r$p, i)))
+  stat <- \(i) map(rs, \(r) rater_stats(inp$n[i, , drop = FALSE], rows(r$top, i), rows(r$p, i), params$detection_threshold))
   point <- stat(seq_len(nrow(inp$n)))
   boots <- replicate(1000, stat(sample.int(nrow(inp$n), replace = TRUE)), simplify = FALSE)
   map_dfr(names(rs), \(r) {
@@ -568,19 +624,25 @@ model_stats <- map_dfr(TASKS, \(t) {
     as_tibble_row(as.list(point[[r]])) |>
       mutate(task = t, rater = r, clips = nrow(inp$n),
              agreement_lo = ci("agreement")[1], agreement_hi = ci("agreement")[2],
-             kappa_lo = ci("kappa")[1], kappa_hi = ci("kappa")[2], .before = 1)
+             kappa_lo = ci("kappa")[1], kappa_hi = ci("kappa")[2],
+             any_coder_match_lo = ci("any_coder_match")[1], any_coder_match_hi = ci("any_coder_match")[2], .before = 1)
   })
 }) |>
   mutate(rater = factor(rater, rev(names(RATER_COLORS))))
 
-ggplot(model_stats, aes(kappa, rater, color = rater)) +
-  geom_vline(xintercept = 0, color = REF, linewidth = 0.4) +
-  geom_errorbar(aes(xmin = kappa_lo, xmax = kappa_hi), width = 0, linewidth = 0.8, orientation = "y") +
+coder_metrics <- c("κ with the clip's coders", "Any coder match")
+stats_long <- bind_rows(
+  transmute(model_stats, task, rater, metric = coder_metrics[1], value = kappa, lo = kappa_lo, hi = kappa_hi),
+  transmute(model_stats, task, rater, metric = coder_metrics[2], value = any_coder_match, lo = any_coder_match_lo, hi = any_coder_match_hi)) |>
+  mutate(metric = factor(metric, coder_metrics))
+ggplot(stats_long, aes(value, rater, color = rater)) +
+  geom_vline(data = tibble(metric = factor(coder_metrics[1], coder_metrics)), aes(xintercept = 0), color = REF, linewidth = 0.4) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0, linewidth = 0.8, orientation = "y") +
   geom_point(size = 2.6) +
-  geom_text(aes(label = sprintf("%.2f", kappa)), nudge_y = 0.32, size = 2.6, color = "#3b3b38") +
-  facet_wrap(~task) +
+  geom_text(aes(label = sprintf("%.2f", value)), nudge_y = 0.32, size = 2.6, color = "#3b3b38") +
+  facet_grid(task ~ metric, scales = "free_x") +
   scale_color_manual(values = RATER_COLORS, guide = "none") +
-  labs(x = "κ with the clip's coders", y = NULL) +
+  labs(x = NULL, y = NULL) +
   theme_irr() +
   theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(color = GRID, linewidth = 0.4))
 
@@ -588,7 +650,9 @@ model_stats |>
   arrange(task, desc(rater)) |>
   transmute(task, rater, clips, agreement, agreement_95ci = sprintf("[%.2f, %.2f]", agreement_lo, agreement_hi),
             kappa, kappa_95ci = sprintf("[%.2f, %.2f]", kappa_lo, kappa_hi),
-            plurality_match, consensus_match, surprisal_bits) |>
+            plurality_match, consensus_match, any_coder_match,
+            "consensus_above_{params$detection_threshold}" := consensus_above_threshold,
+            "labels_above_{params$detection_threshold}" := labels_above_threshold, surprisal_bits) |>
   knitr::kable(digits = 3)
 ```
 
@@ -636,7 +700,7 @@ ggplot(who, aes(kappa, fct_rev(pair), color = kind)) +
   geom_point(size = 2.4) +
   geom_text(aes(label = sprintf("%.2f", kappa)), nudge_y = 0.33, size = 2.5, color = "#3b3b38") +
   facet_wrap(~task) +
-  scale_color_manual(values = c("coders vs. coders" = "#3b3b38", "model vs. coders" = "#eda100", "model vs. model" = "#6250d6")) +
+  scale_color_manual(values = c("coders vs. coders" = "#3b3b38", "model vs. coders" = CAT[5], "model vs. model" = CAT[6])) +
   labs(x = "κ (dashed: coders vs. coders)", y = NULL, color = NULL) +
   theme_irr() +
   theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(color = GRID, linewidth = 0.4))
@@ -644,63 +708,79 @@ ggplot(who, aes(kappa, fct_rev(pair), color = kind)) +
 
 ## Models vs. consensus labels
 
-The comparisons above score a model against every coder on a clip, so a clip the coders split on counts against everyone. Here the target is the **consensus label**: on clips where at least 80% of coders chose the same primary activity (as in *Consensus clips*), that label is treated as the right answer.
+The comparisons above score a model against every coder on a clip. Here, instead I looked at consensus labels where at least 80% of the coders agreed on the primary activity.
 
-- **Accuracy** is the share of consensus clips where the rater gave the consensus label. **κ** corrects it for chance with the rater's and the consensus labels' frequencies.
-- **A single coder** is each coder on the clip scored against the consensus label, which they are part of. It is high partly by construction (on a 4-of-5 clip, 4 coders are right), so read it as a reference, not a fair contest.
-- **Most frequent label (no video)** always answers the coders' most common label for the task, as before.
+- Accuracy is the share of consensus clips where the rater gave the consensus label. κ corrects it for chance with the rater's and the consensus labels' frequencies.
+- A single coder is each coder on the clip scored against the consensus label, which they are part of. It is high partly by construction (on a 4-of-5 clip, 4 coders are right), so read it as a reference, not a fair contest.
+- Most frequent label (no video) always answers the coders' most common label for the task, as before.
+- **Consensus label above `r params$detection_threshold`** (right) is the share of consensus clips where the rater gives the consensus label more than `r params$detection_threshold` probability. Point size is how many labels clear `r params$detection_threshold` per consensus clip: a bigger point detects more labels, so it matches more easily.
 - 95% CIs bootstrap over the consensus clips (1000 draws).
 
 ```{r consensus-models}
 #| fig-width: 10
-#| fig-height: 3.4
+#| fig-height: 5.5
 set.seed(0)
 cons_stats <- map_dfr(TASKS, \(t) {
   inp <- inputs[[t]]
   cons <- apply(inp$n / rowSums(inp$n), 1, max) >= 0.8
   nc <- inp$n[cons, , drop = FALSE]
-  rs <- c(list("a single coder" = NULL), setNames(list(baseline_rater(inp$n)$top[cons, , drop = FALSE]), BASELINE),
-          map(inp$probs, \(p) one_hot(p[cons, , drop = FALSE])))
-  map_dfr(names(rs), \(r) {
-    st <- \(i) consensus_stats(nc[i, , drop = FALSE], if (is.null(rs[[r]])) NULL else rs[[r]][i, , drop = FALSE])
+  ps <- c(list("a single coder" = NULL), setNames(list(baseline_rater(inp$n)$p[cons, , drop = FALSE]), BASELINE),
+          map(inp$probs, \(p) p[cons, , drop = FALSE]))
+  truth <- max.col(nc, "first")
+  thr <- params$detection_threshold
+  map_dfr(names(ps), \(r) {
+    p <- ps[[r]]
+    st <- \(i) c(consensus_stats(nc[i, , drop = FALSE], if (is.null(p)) NULL else one_hot(p[i, , drop = FALSE])),
+                 # labels the rater gives more than the threshold count as detected
+                 consensus_above = if (is.null(p)) NA else mean(p[cbind(i, truth[i])] > thr),
+                 labels_above = if (is.null(p)) NA else mean(rowSums(p[i, , drop = FALSE] > thr)))
     b <- replicate(1000, st(sample.int(nrow(nc), replace = TRUE)))
+    q <- \(k, pr) unname(quantile(b[k, ], pr, na.rm = TRUE))
     as_tibble_row(as.list(st(seq_len(nrow(nc))))) |>
       mutate(task = t, rater = r, .before = 1) |>
-      mutate(accuracy_lo = quantile(b["accuracy", ], 0.025), accuracy_hi = quantile(b["accuracy", ], 0.975),
-             kappa_lo = quantile(b["kappa", ], 0.025, na.rm = TRUE), kappa_hi = quantile(b["kappa", ], 0.975, na.rm = TRUE))
+      mutate(accuracy_lo = q("accuracy", 0.025), accuracy_hi = q("accuracy", 0.975),
+             kappa_lo = q("kappa", 0.025), kappa_hi = q("kappa", 0.975),
+             consensus_above_lo = q("consensus_above", 0.025), consensus_above_hi = q("consensus_above", 0.975))
   })
 }) |>
   mutate(rater = factor(rater, c("a single coder", BASELINE, names(MODEL_COLORS))))
 
-ggplot(cons_stats, aes(kappa, fct_rev(rater), color = rater)) +
-  geom_vline(xintercept = 0, color = REF, linewidth = 0.4) +
-  geom_errorbar(aes(xmin = kappa_lo, xmax = kappa_hi), width = 0, linewidth = 0.8, orientation = "y") +
-  geom_point(size = 2.6) +
-  geom_text(aes(label = sprintf("%.2f", kappa)), nudge_y = 0.32, size = 2.6, color = "#3b3b38") +
-  facet_wrap(~task) +
+cons_metrics <- c("κ against the consensus label", sprintf("Consensus label above %s", params$detection_threshold))
+cons_long <- bind_rows(
+  transmute(cons_stats, task, rater, metric = cons_metrics[1], value = kappa, lo = kappa_lo, hi = kappa_hi, labels_above = NA_real_),
+  transmute(cons_stats, task, rater, metric = cons_metrics[2], value = consensus_above, lo = consensus_above_lo, hi = consensus_above_hi, labels_above)) |>
+  filter(!is.na(value)) |>
+  mutate(metric = factor(metric, cons_metrics))
+ggplot(cons_long, aes(value, fct_rev(rater), color = rater)) +
+  geom_vline(data = tibble(metric = factor(cons_metrics[1], cons_metrics)), aes(xintercept = 0), color = REF, linewidth = 0.4) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0, linewidth = 0.8, orientation = "y") +
+  geom_point(data = filter(cons_long, metric == cons_metrics[1]), size = 2.6) +
+  geom_point(data = filter(cons_long, metric == cons_metrics[2]), aes(size = labels_above)) +
+  geom_text(aes(label = sprintf("%.2f", value)), nudge_y = 0.36, size = 2.6, color = "#3b3b38") +
+  facet_grid(task ~ metric, scales = "free_x") +
   scale_color_manual(values = c("a single coder" = "#3b3b38", setNames("#9a9992", BASELINE), MODEL_COLORS), guide = "none") +
-  labs(x = "κ against the consensus label", y = NULL) +
+  scale_size_area(max_size = 6, name = sprintf("Labels above %s per clip", params$detection_threshold)) +
+  labs(x = NULL, y = NULL) +
   theme_irr() +
   theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(color = GRID, linewidth = 0.4))
 
 cons_stats |>
   transmute(task, rater, clips, accuracy, accuracy_95ci = sprintf("[%.2f, %.2f]", accuracy_lo, accuracy_hi),
-            kappa, kappa_95ci = sprintf("[%.2f, %.2f]", kappa_lo, kappa_hi)) |>
+            kappa, kappa_95ci = sprintf("[%.2f, %.2f]", kappa_lo, kappa_hi),
+            "consensus_above_{params$detection_threshold}" := consensus_above,
+            "consensus_above_{params$detection_threshold}_95ci" := if_else(is.na(consensus_above), NA, sprintf("[%.2f, %.2f]", consensus_above_lo, consensus_above_hi)),
+            "labels_above_{params$detection_threshold}" := labels_above) |>
   knitr::kable(digits = 3)
-```
-
-Accuracy by consensus label: on the consensus clips with each label, the share where the rater gave it.
-
-```{r consensus-labels}
-map_dfr(TASKS, \(t) consensus_by_label(inputs[[t]]$n, inputs[[t]]$probs) |> mutate(task = t, .before = 1)) |>
-  pivot_wider(names_from = rater, values_from = accuracy) |>
-  arrange(task, desc(clips)) |>
-  show_table(page_length = 20)
 ```
 
 ## Model confusion matrices
 
-Rows are the coders' labels and columns the model's prediction, each clip weighted 1 (a clip's coders split its weight). Row proportions: when coders say $i$, how often the model says $j$. Labels are ordered as in the coder confusion matrices.
+Rows are the coders' labels and columns the model's answer, each clip weighted 1 (a clip's coders split its weight). Row proportions: when coders say $i$, how often the model says $j$. Labels are ordered as in the coder confusion matrices. These compare the model with people; the model's confusion with itself is in the next section.
+
+This report was rendered with `model_answers: "`r params$model_answers`"`:
+
+- `"top"`: each clip's weight goes to the model's most probable label, as for every κ and agreement figure above.
+- `"probability"`: each clip's weight is spread over labels by the model's probabilities, so a model that is 60/40 between two labels puts 0.4 of the clip in the second column. This shows where the model hesitates, not only where it ends up. Model probabilities are usually less sharp than a coder's single answer, so the diagonal is lower and the off-diagonal cells more spread out than with `"top"`.
 
 ```{r model-confusion}
 #| results: asis
@@ -711,31 +791,70 @@ for (t in TASKS) {
   inp <- inputs[[t]]
   for (mdl in names(inp$probs)) {
     cat("\n\n#### ", mdl, "\n\n", sep = "")
-    m <- order_confusion(crossprod(inp$n / rowSums(inp$n), one_hot(inp$probs[[mdl]])))
-    print(plot_confusion(m, "proportion", paste(t, "·", mdl), "Model", "Coders"))
+    m <- apply_order(model_confusion(inp$n, inp$probs[[mdl]], params$model_answers), rownames(order_confusion(coincidence(inp$n))))
+    print(plot_confusion(m, "proportion", paste(t, "·", mdl, "·", params$model_answers), "Model", "Coders"))
   }
   cat("\n\n:::\n\n")
 }
 ```
 
+## Within-model confusion
+
+The model's own version of the coders' confusion matrix, which doesn't involve the coders at all. For people, the matrix pairs two coders on the same clip; for a model, it pairs two independent draws from its probability distribution on the clip, each clip weighted 1. Nothing is sampled: cell $(i, j)$ adds $p_i p_j$ for each clip, the exact probability of that pair of draws. Row proportions: when the model says $i$, how often a second draw says $j$. Off-diagonal cells are labels the model hesitates between. With top labels alone this matrix would be all diagonal, since a model gives one answer per clip, so it always uses the probabilities, whatever `model_answers` is set to. The coders' matrix is first for reference, and labels are in its order.
+
+```{r own-confusion}
+#| results: asis
+#| fig-width: 8
+#| fig-height: 7
+for (t in TASKS) {
+  cat("\n\n### ", t, "\n\n::: {.panel-tabset}\n\n", sep = "")
+  inp <- inputs[[t]]
+  lab <- rownames(order_confusion(coincidence(inp$n)))
+  cat("\n\n#### coders\n\n")
+  print(plot_confusion(order_confusion(coincidence(inp$n)), "proportion", paste(t, "· coders (each other)"), "Another coder", "Coder"))
+  for (mdl in names(inp$probs)) {
+    cat("\n\n#### ", mdl, "\n\n", sep = "")
+    m <- model_own_confusion(inp$probs[[mdl]])
+    keep <- c(intersect(lab, rownames(m)), setdiff(rownames(m), lab))
+    m <- m[keep, keep]
+    m <- m[rowSums(m) > 1e-3, colSums(m) > 1e-3, drop = FALSE]
+    print(plot_confusion(m, "proportion", paste(t, "·", mdl, "(own)"), "Second draw", "Model"))
+  }
+  cat("\n\n:::\n\n")
+}
+```
+
+Labels the model puts less than 0.001 clips' worth of probability on in total are left out.
+
+## Model uncertainty vs. coder disagreement
+
+Is a model unsure on the clips where people disagree? For every clip, coder disagreement is the entropy of the coders' label shares (0 when every coder agrees and at most log₂(number of coders). Model uncertainty is the entropy of the model's distribution over labels on the same clip. If the model's probabilities track human disagreement, the points rise from left to right; R is the Spearman correlation across clips.
+
+```{r uncertainty}
+#| fig-width: 10
+#| fig-height: 6.5
+unc <- map_dfr(TASKS, \(t) clip_uncertainty(inputs[[t]]$n, inputs[[t]]$probs) |> mutate(task = t, .before = 1)) |>
+  mutate(model = factor(model, names(MODEL_COLORS)))
+ggplot(unc, aes(coder_entropy, model_entropy, color = model)) +
+  geom_jitter(width = 0.03, height = 0, size = 1.3, alpha = 0.5) +
+  geom_smooth(method="lm") +
+  ggpubr::stat_cor(method="spearman") +
+  facet_grid(task ~ model) +
+  scale_color_manual(values = MODEL_COLORS, guide = "none") +
+  labs(x = "Coder disagreement (entropy)", y = "Model uncertainty (entropy)") +
+  theme_irr()
+```
+
 ## Human vs. model confusion matrices
 
-Do the models confuse the same activities people do? The coders' matrix is the coincidence matrix as row proportions: when a coder says *i*, the share of the other coders on the clip who say *j*. A model's matrix is the one above: when coders say *i*, the share of the time the model says *j*. Both are on the same clips and labels.
-
-**Similarity** is the Pearson r between two matrices' off-diagonal cells: where answers go when they leave the coders' label. It uses rows (coder labels) with at least 10 coder answers, since rarer rows are mostly noise. r near 1 means the two put their mistakes on the same labels.
-
-Every comparison splits the clips into two random halves and builds one matrix from each half, so no clip is counted in both and every r rests on the same amount of data. The figure is the mean over 200 splits, and the bars are the middle 95% of splits. Comparing two different raters averages both directions (A's matrix from the first half against B's from the second, and the reverse).
-
-- **Coders vs. coders (reference)** is the coders' matrix from one half against the coders' matrix from the other: how alike two independent sets of human data are. It is the ceiling for the rows below.
-- **Model, two halves of clips** is within each model: its confusion matrix from one half of the clips against its matrix from the other half. It is below 1 because the two halves are different clips, so it measures how stable the model's confusion pattern is, the same way the coders' reference does. (A model scored twice on the same clips gives identical predictions, so that comparison would be 1 and tell you nothing.)
-- **Coders vs. model** is how human-like each model's confusions are. Near the reference means the model confuses what people confuse.
-- **Model vs. model** is across models: whether they share a pattern of mistakes.
+Do models confuse the same activities people do? By default only comparing the models' own confusion matrix with pearson r. Two-halves randomly splits the clips into two halves.
 
 ```{r confusion-similarity}
 #| fig-width: 10
-#| fig-height: 3.8
-conf_sim <- map_dfr(TASKS, \(t) confusion_similarity(inputs[[t]]$n, inputs[[t]]$probs) |> mutate(task = t, .before = 1)) |>
-  identity()
+#| fig-height: !expr if (params$similarity_all) 7 else 3.4
+sim_comparisons <- if (params$similarity_all) SIMILARITY_COMPARISONS else SIMILARITY_DEFAULT
+conf_sim <- map_dfr(TASKS, \(t) confusion_similarity(inputs[[t]]$n, inputs[[t]]$probs, params$model_answers,
+                                                     comparisons = sim_comparisons) |> mutate(task = t, .before = 1))
 conf_sim |>
   mutate(pair = fct_rev(fct_inorder(pair))) |>
   ggplot(aes(r, pair, color = comparison)) +
@@ -744,14 +863,10 @@ conf_sim |>
   geom_point(size = 2.4) +
   geom_text(aes(label = sprintf("%.2f", r)), nudge_y = 0.33, size = 2.5, color = "#3b3b38") +
   facet_wrap(~task) +
-  scale_color_manual(values = c("coders vs. coders (reference)" = "#3b3b38", "model, two halves of clips" = "#e87ba4", "coders vs. model" = "#eda100", "model vs. model" = "#6250d6")) +
+  scale_color_manual(values = SIMILARITY_COLORS) +
   labs(x = "Similarity of off-diagonal confusions (Pearson r, mean over split halves)", y = NULL, color = NULL) +
   theme_irr() +
   theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(color = GRID, linewidth = 0.4))
-
-conf_sim |>
-  transmute(task, comparison, pair, rows_used = rows, r, r_95range = sprintf("[%.2f, %.2f]", r_lo, r_hi)) |>
-  knitr::kable(digits = 3)
 ```
 
 ### Where the models' confusions differ from people's
@@ -762,7 +877,7 @@ Each cell is the model's row proportion minus the coders', in the coders' label 
 #| results: asis
 #| fig-width: 8
 #| fig-height: 7
-conf_cmp <- map_dfr(TASKS, \(t) confusion_compare(inputs[[t]]$n, inputs[[t]]$probs) |> mutate(task = t, .before = 1))
+conf_cmp <- map_dfr(TASKS, \(t) confusion_compare(inputs[[t]]$n, inputs[[t]]$probs, params$model_answers) |> mutate(task = t, .before = 1))
 for (t in TASKS) {
   cat("\n\n#### ", t, "\n\n::: {.panel-tabset}\n\n", sep = "")
   for (mdl in names(inputs[[t]]$probs)) {
@@ -771,40 +886,6 @@ for (t in TASKS) {
   }
   cat("\n\n:::\n\n")
 }
-```
-
-## By label
-
-Per label: the share of coder answers (each clip weighted 1) and of model predictions that are this label. **Recall**: when coders choose it, how often the model does. **Precision**: when the model chooses it, the share of coders who agree. A model share far above the coder share is a label the model overuses.
-
-```{r model-labels}
-map_dfr(TASKS, \(t) map_dfr(names(inputs[[t]]$probs), \(mdl) {
-  inp <- inputs[[t]]
-  model_label_table(inp$n, one_hot(inp$probs[[mdl]])) |> mutate(task = t, model = mdl, .before = 1)
-})) |>
-  arrange(task, model, desc(coder_share)) |>
-  show_table(page_length = 20)
-```
-
-## Clips where the models miss the coders
-
-Each model's prediction, with its probability, next to the coders' labels. Sorted by the share of coders who chose the models' labels (averaged over models), lowest first.
-
-```{r model-clips}
-map_dfr(TASKS, \(t) {
-  inp <- inputs[[t]]
-  share <- inp$n / rowSums(inp$n)
-  preds <- map(inp$probs, \(p) {
-    i <- max.col(p, "first")
-    list(text = sprintf("%s (%.2f)", colnames(p)[i], p[cbind(seq_len(nrow(p)), i)]), hit = rowSums(one_hot(p) * share))
-  })
-  tibble(task = t, videoFilename = rownames(inp$n),
-         coder_labels = apply(inp$n, 1, \(r) fmt_counts(sort(r, decreasing = TRUE))),
-         !!!map(preds, "text"),
-         mean_coder_share = rowMeans(sapply(preds, \(x) x$hit)))
-}) |>
-  arrange(task, mean_coder_share) |>
-  show_table(digits = 2)
 ```
 
 # Clips to review
@@ -827,7 +908,7 @@ ggplot(hard_plot, aes(jx, jy)) +
   geom_point(aes(color = hardest), size = 1.8, alpha = 0.75) +
   geom_text(data = filter(hard_plot, hardest), aes(label = difficulty_rank), size = 2.5, nudge_y = 0.03, color = "#3b3b38") +
   facet_wrap(~task) +
-  scale_color_manual(values = c(`TRUE` = "#e34948", `FALSE` = "#c3c2b7"), labels = c(`TRUE` = sprintf("%d hardest", N_HARD), `FALSE` = "other clips")) +
+  scale_color_manual(values = c(`TRUE` = HIGHLIGHT, `FALSE` = "#c3c2b7"), labels = c(`TRUE` = sprintf("%d hardest", N_HARD), `FALSE` = "other clips")) +
   coord_equal(xlim = c(-0.03, 1.03), ylim = c(-0.03, 1.03)) +
   labs(x = "Coder agreement (coder pairs choosing the same label)", y = "Model agreement with the coders (mean over models)", color = NULL) +
   theme_irr() +
@@ -890,14 +971,9 @@ conf |>
   labs(x = "Weighted disagreeing coder pairs (label = confusability)", y = NULL) +
   theme_irr() +
   theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(color = GRID, linewidth = 0.4))
-
-show_table(conf)
-show_table(conf_clips)
 ```
 
-# What would raise reliability?
-
-Primary activity α is about 0.5 for both tasks, against the usual 0.80 bar. This section tries three levers on the annotations already collected, so each is a counterfactual: what α would be if coders had made the same judgments under a different scheme.
+# Trying to increase reliability
 
 ## Coarser label sets
 
@@ -922,7 +998,7 @@ schemes |>
 knitr::kable(schemes, digits = 3)
 ```
 
-The *6 broad categories* scheme maps every label like this:
+The 6 broad categories scheme maps every label like this:
 
 ```{r scheme-map}
 tibble(label = radix_sort(ann$primaryActivity)) |>
@@ -931,26 +1007,28 @@ tibble(label = radix_sort(ann$primaryActivity)) |>
   summarise(labels = paste(label, collapse = ", "), .by = category) |>
   knitr::kable()
 ```
+Alternative remapping did not increase this further.
 
 ## Leaving out the least consistent coders
 
-Coders are ranked by their agreement with the other coders on the same clips (as in *By coder*), and α is recomputed without the *k* lowest. **Caveat:** like the best-first curve, this picks coders by the same agreement it then measures, so it overstates the gain from replacing them with new coders.
-
 ```{r coder-drop}
 #| fig-width: 10
-#| fig-height: 3.6
+#| fig-height: 6
 drops <- by_task_field(\(t, f) coder_drop_alpha(mains[[t]], f))
-ggplot(drops, aes(coders_dropped, krippendorff_alpha, color = task)) +
-  geom_hline(yintercept = c(0.667, 0.8), color = REF, linetype = "dashed", linewidth = 0.4) +
+drop_metrics <- c(krippendorff_alpha = "Krippendorff's α", pairwise_agreement = "Pairwise agreement")
+drops |>
+  pivot_longer(names(drop_metrics), names_to = "metric") |>
+  mutate(metric = factor(drop_metrics[metric], drop_metrics)) |>
+  ggplot(aes(coders_dropped, value, color = task)) +
+  geom_hline(data = tibble(metric = factor(drop_metrics[[1]], drop_metrics)), aes(yintercept = 0.667), color = REF, linetype = "dashed", linewidth = 0.4) +
+  geom_hline(data = tibble(metric = factor(drop_metrics[[1]], drop_metrics)), aes(yintercept = 0.8), color = REF, linetype = "dashed", linewidth = 0.4) +
   geom_line(linewidth = 0.8) +
   geom_point(size = 1.8) +
-  facet_wrap(~field) +
+  facet_grid(metric ~ field, switch = "y", scales = "free_y") +
   scale_color_manual(values = TASK_COLORS) +
-  scale_y_continuous(limits = c(0.4, 0.85)) +
-  labs(x = "Least consistent coders left out", y = "Krippendorff's α", color = NULL) +
-  theme_irr()
-
-show_table(drops)
+  labs(x = "Least consistent coders left out (dashed: α = 0.667 and 0.80)", y = NULL, color = NULL) +
+  theme_irr() +
+  theme(strip.placement = "outside")
 ```
 
 ## Aggregating coders
@@ -963,4 +1041,651 @@ by_task_field(\(t, f) majority_stability(mains[[t]], f)) |>
   mutate(plurality_95range = sprintf("[%.2f, %.2f]", lo, hi), .after = plurality_labels_agree) |>
   select(-lo, -hi) |>
   knitr::kable(digits = 3)
+```
+
+
+# WIP: Activity priority rankings
+
+This part is attempting to use a data-driven way to try to rank the activities to increase inter-model reliability before collecting new annotations on Prolific.
+
+```{r rk-setup}
+library(knitr)
+
+theme_set(theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank(), legend.position = "bottom", plot.margin = margin(5.5, 5.5, 5.5, 60)))
+set.seed(2026)
+
+MODELS <- c("qwen3.8-27b", "internvl3.5-30b-a3b", "kimi-vl-a3b")
+CONDITIONS <- c(instructions = "No ranking",
+                posthoc = sprintf("No ranking, ranked afterwards (> %.2f)", params$posthoc_threshold),
+                ranking = "Ranking", ranking_listed = "Ranking, listed",
+                ranking_moving = "Ranking + moving around", ranking_moving_listed = "Ranking + moving around, listed",
+                other_first = "Ranking, other first", moved_first = "Ranking, moved first",
+                instructions_no_none = "No ranking, no 'no activity'",
+                ranking_listed_no_none = "Ranking, listed, no 'no activity'",
+                ranking_moving_listed_no_none = "Ranking + moving around, listed, no 'no activity'")
+PRIORITY <- jsonlite::fromJSON("../activities.json", simplifyVector = FALSE)$activityPriority
+# The local activities.json may not have the ranking; fall back to the ranking the prompts used (listed below).
+# Tier 1 ("any other activity") is left empty: tier_of puts any label not in a lower tier there
+if (is.null(PRIORITY)) PRIORITY <- list(
+  do = list(list(), list("walking", "crawling"), list("being moved around"), list("looking around"), list("other"), list("no activity")),
+  see = list(list(), list("walking", "crawling"), list("other"), list("no activity")))
+LOCOMOTION <- list(do = c("walking", "crawling", "being moved around"), see = c("walking", "crawling"))
+VIEWS <- c("As asked", "Locomotion merged")
+
+# Colours from helpers.R (RColorBrewer, no orange)
+model_cols <- MODEL_COLORS[MODELS]
+view_cols <- setNames(CAT[1:2], VIEWS)
+
+# Combine the per-shard scoring outputs into one compressed file the report can travel with
+data_file <- "data/models/rankings.csv.gz"
+if (dir.exists(params$raw_dir)) {
+  list.files(params$raw_dir, "_(sample|listed)_shard\\d+of\\d+\\.csv$", full.names = TRUE) |>
+    map_dfr(\(f) read_csv(f, col_types = cols_only(model = "c", condition = "c", task = "c", videoFilename = "c", label = "c", prob = "d"))) |>
+    write_csv(data_file)
+}
+scores <- read_csv(data_file, show_col_types = FALSE) |>
+  mutate(label = recode(label, "playing without toy" = "playing without object"))
+
+rk_ann <- read_csv("data/annotations.csv", col_types = cols(isTraining = "l", isAttentionCheck = "l", attemptNumber = "i")) |>
+  filter(!isTraining, !isAttentionCheck) |>
+  transmute(videoFilename, annotatorName, task = taskType, label = recode(primaryActivity, "playing without toy" = "playing without object"))
+
+# "moving around" replaces the locomotion labels; model probabilities are summed
+merge_locomotion <- function(d, value = "prob") {
+  d <- mutate(d, label = if_else(label %in% LOCOMOTION[[task[1]]], "moving around", label), .by = task)
+  if (value %in% names(d)) summarise(d, "{value}" := sum(.data[[value]]), .by = -all_of(value)) else d
+}
+both_views <- function(d) bind_rows(`As asked` = d, `Locomotion merged` = merge_locomotion(d), .id = "view") |>
+  mutate(view = factor(view, VIEWS))
+
+# Prompt versions still being scored are left out until every model has finished every clip
+coverage <- scores |> distinct(model, condition, task, videoFilename) |> count(model, condition, task, name = "clips")
+n_clips <- max(coverage$clips)
+finished <- coverage |>
+  summarise(done = n() == length(MODELS) && all(clips == n_clips), clips = min(clips), .by = c(condition, task))
+pending <- filter(finished, !done)
+scores <- semi_join(scores, filter(finished, done), by = c("condition", "task"))
+
+tops <- both_views(scores) |>
+  slice_max(prob, n = 1, with_ties = FALSE, by = c(view, model, condition, task, videoFilename)) |>
+  select(view, model, condition, task, videoFilename, label)
+
+# "Ranked afterwards": from the no-ranking prompt's probabilities, every label above the threshold (and always the top
+# label) is a candidate; the candidate in the earliest tier of activities.json's ranking wins, then the more probable one
+tier_of <- function(label, task) {
+  tiers <- map(PRIORITY[[task]], unlist)
+  map_int(label, \(l) {
+    l <- if (l == "moving around") LOCOMOTION[[task]] else l
+    hit <- which(map_lgl(tiers, \(t) any(l %in% t)))
+    if (length(hit)) min(hit) else 1L
+  })
+}
+posthoc <- both_views(filter(scores, condition == "instructions")) |>
+  mutate(tier = tier_of(label, task[1]), .by = task) |>
+  filter(prob > params$posthoc_threshold | prob == max(prob), .by = c(view, model, task, videoFilename)) |>
+  arrange(tier, desc(prob)) |>
+  slice_head(n = 1, by = c(view, model, task, videoFilename)) |>
+  transmute(view, model, condition = "posthoc", task, videoFilename, label)
+tops <- bind_rows(tops, posthoc)
+
+cond_lab <- \(x) factor(CONDITIONS[x], CONDITIONS)
+FACETS <- facet_wrap(~task, scales = "free_x", labeller = labeller(task = c(do = "Do", see = "See")))
+```
+
+The three video LLMs scored every activity label for each clip under several prompt versions. Each version adds a different priority rule to the coders' task instructions:
+
+- **No ranking**: the coders' task instructions and activity definitions only.
+- **Ranking**: the ranking in `activities.json`. For do: any other activity > walking, crawling > being moved around > looking around > other > no activity. For see: any other activity > walking, crawling > other > no activity. The top tier is written as "Any activity not named below (cleaning, cooking, …)".
+- **Ranking, listed**: the same ranking, with every top-tier activity on its own line ("Any of these activities, all ranked equally:").
+- **Ranking + moving around**: the same ranking, with walking, crawling and (for do) being moved around replaced by one "moving around" label. Also run in a **listed** form.
+- **Ranking, other first**: "other" goes right after the specific activities, ahead of locomotion.
+- **Ranking, moved first** (do only): being moved around goes ahead of walking and crawling.
+- **No 'no activity'**: the no-ranking, listed ranking and listed moving-around prompts with the "no activity" label removed, so every clip gets an activity or "other".
+- **No ranking, ranked afterwards**: no new prompt. From the no-ranking prompt's probabilities, every label above `r params$posthoc_threshold` is a candidate, and the candidate highest in the ranking wins.
+
+The clips are the 200 rated main-v1 clips plus 800 random clips from the 2026.1 pool. Each model's answer is its most probable label. Agreement with coders is for 200 clips while agreement between models is across 1000 clips.
+
+```{r rk-coverage}
+tops |> filter(view == "As asked") |> distinct(task, condition, videoFilename) |> count(task, condition, name = "clips") |>
+  mutate(condition = cond_lab(condition)) |> arrange(task, condition) |>
+  pivot_wider(names_from = task, values_from = clips) |>
+  kable(caption = "Clips scored by every model, per prompt version")
+if (nrow(pending)) pending |> transmute(task, condition = cond_lab(condition), `clips so far (slowest model)` = clips) |>
+  kable(caption = "Still being scored, left out of this render")
+```
+
+Prompt versions that merge locomotion offer fewer labels, so agreement can rise just because there are fewer ways to disagree. In the **locomotion merged** view, walking, crawling and being moved around are merged after scoring for every prompt version (summing their probabilities). That puts all versions on the same label set.
+
+## Agreement between models
+
+```{r rk-pair-agreement}
+pairs <- combn(sort(unique(tops$model)), 2, simplify = FALSE)
+pair_tops <- map_dfr(pairs, \(p) {
+  inner_join(filter(tops, model == p[1]), filter(tops, model == p[2]), by = c("view", "condition", "task", "videoFilename")) |>
+    transmute(view, condition, task, videoFilename, pair = paste(p, collapse = " – "), a = label.x, b = label.y)
+})
+
+rk_kappa <- function(a, b) {
+  lv <- union(a, b); a <- factor(a, lv); b <- factor(b, lv)
+  po <- mean(a == b); pe <- sum(prop.table(table(a)) * prop.table(table(b)))
+  (po - pe) / (1 - pe)
+}
+
+pair_stats <- pair_tops |>
+  summarise(agree = mean(a == b), kappa = rk_kappa(a, b), n = n(), .by = c(view, task, condition, pair))
+
+# Clip bootstrap: resample clips, keep each clip's results together across prompt versions and pairs
+agree_by_clip <- pair_tops |>
+  summarise(agree = mean(a == b), .by = c(view, task, condition, videoFilename))   # mean over model pairs
+boot_agree <- agree_by_clip |>
+  nest(.by = c(view, task)) |>
+  mutate(boot = map(data, \(d) {
+    w <- pivot_wider(d, names_from = condition, values_from = agree)
+    conds <- intersect(names(CONDITIONS), names(w))
+    m <- as.matrix(w[conds])
+    b <- replicate(params$n_boot, colMeans(m[sample(nrow(m), replace = TRUE), , drop = FALSE]))
+    b <- matrix(b, nrow = length(conds), dimnames = list(conds, NULL))
+    tibble(condition = conds, est = colMeans(m),
+           lo = apply(b, 1, quantile, .025), hi = apply(b, 1, quantile, .975),
+           diff = est - est[1],
+           diff_lo = apply(b - rep(b[1, ], each = nrow(b)), 1, quantile, .025),
+           diff_hi = apply(b - rep(b[1, ], each = nrow(b)), 1, quantile, .975))
+  })) |>
+  select(-data) |> unnest(boot)
+```
+
+The figure shows the share of clips where two models give the same top label, averaged over the three model pairs. Error bars are 95% bootstrap intervals over clips.
+
+```{r rk-fig-agreement, fig.width = 11, fig.height = 5.5}
+boot_agree |>
+  ggplot(aes(cond_lab(condition), est, colour = view)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = .5)) +
+  FACETS +
+  scale_colour_manual(values = view_cols, name = NULL) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Same top label (mean over model pairs)") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+### Krippendorff's α
+
+Krippendorff's α (nominal) treats the models as raters of each clip, either all three models or qwen and internvl only (kimi is the outlier). Labels are as asked, with no merging after scoring. The dashed line is α among the coders on the rated main-v1 clips. Error bars are 95% bootstrap intervals over clips.
+
+```{r rk-alpha}
+# Nominal α from per-clip label counts (rows = clips, columns = labels); clips with fewer than 2 ratings are dropped
+alpha_nominal <- function(counts) {
+  m <- rowSums(counts); counts <- counts[m >= 2, , drop = FALSE]; m <- m[m >= 2]
+  disagree <- (m * (m - 1) - rowSums(counts * (counts - 1))) / (m - 1)   # ordered disagreeing pairs, weighted
+  nc <- colSums(counts); n <- sum(nc)
+  1 - (n - 1) * sum(disagree) / (n^2 - sum(nc^2))
+}
+rk_count_matrix <- \(d) d |> count(videoFilename, label) |> pivot_wider(names_from = label, values_from = n, values_fill = 0) |>
+  select(-videoFilename) |> as.matrix()
+boot_alpha <- function(counts) {
+  b <- replicate(params$n_boot, alpha_nominal(counts[sample(nrow(counts), replace = TRUE), , drop = FALSE]))
+  tibble(alpha = alpha_nominal(counts), lo = quantile(b, .025), hi = quantile(b, .975))
+}
+
+MODEL_SETS <- list(`All three models` = MODELS, `qwen + internvl` = c("qwen3.8-27b", "internvl3.5-30b-a3b"))
+set_cols <- setNames(CAT[c(2, 1)], names(MODEL_SETS))
+model_alpha <- imap_dfr(MODEL_SETS, \(ms, nm) filter(tops, view == "As asked", model %in% ms) |> mutate(models = nm)) |>
+  mutate(models = factor(models, names(MODEL_SETS))) |>
+  nest(.by = c(models, task, condition)) |>
+  mutate(a = map(data, \(d) boot_alpha(rk_count_matrix(d)))) |>
+  select(-data) |> unnest(a)
+
+coder_alpha <- rk_ann |>
+  nest(.by = task) |>
+  mutate(alpha = map_dbl(data, \(d) alpha_nominal(rk_count_matrix(d)))) |>
+  select(-data)
+```
+
+```{r rk-fig-alpha, fig.width = 11, fig.height = 6.5}
+model_alpha |>
+  ggplot(aes(cond_lab(condition), alpha, colour = models)) +
+  geom_hline(aes(yintercept = alpha), data = coder_alpha, linetype = "dashed", colour = "grey40") +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = .5)) +
+  FACETS +
+  scale_colour_manual(values = set_cols, name = NULL) +
+  scale_y_continuous(limits = c(0.2, 0.7), breaks = seq(0.2, 0.7, 0.1)) +
+  labs(x = NULL, y = "Krippendorff's α", title = "Agreement between models by prompt version", caption = "Dashed: α among coders on the rated main-v1 clips") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+```{r rk-fig-pairs, fig.width = 11, fig.height = 5.5}
+pair_stats |>
+  filter(view == "Locomotion merged") |>
+  ggplot(aes(cond_lab(condition), kappa, colour = pair, group = pair)) +
+  geom_line() + geom_point(size = 2.5) +
+  FACETS +
+  scale_colour_manual(values = CAT[c(1, 2, 6)], name = NULL) +
+  labs(x = NULL, y = "Cohen's κ (locomotion merged)") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+The correlation of the models' label probabilities shows whether the distributions converge:
+
+```{r rk-tbl-prob}
+both_views(scores) |>
+  pivot_wider(names_from = model, values_from = prob) |>
+  nest(.by = c(view, task, condition)) |>
+  mutate(r = map_dbl(data, \(d) { m <- as.matrix(select(d, any_of(MODELS))); mean(cor(m, use = "pairwise.complete.obs")[upper.tri(diag(ncol(m)))]) })) |>
+  select(-data) |>
+  mutate(condition = cond_lab(condition)) |>
+  pivot_wider(names_from = condition, values_from = r) |>
+  arrange(task, view) |>
+  kable(digits = 3, caption = "Mean pairwise Pearson r of label probabilities")
+```
+
+## Agreement with coders
+
+Of course, coders may agree more if they are asked to rank the activities as well.
+
+```{r rk-coders}
+ann_m <- merge_locomotion(rk_ann)
+rated <- semi_join(tops, distinct(ann_m, task, videoFilename), by = c("task", "videoFilename")) |>
+  filter(view == "Locomotion merged")
+
+coder_coder <- ann_m |>
+  summarise(pairs = choose(n(), 2), same = sum(choose(table(label), 2)), .by = c(task, videoFilename)) |>
+  summarise(agree = sum(same) / sum(pairs), .by = task)
+
+model_coder_clip <- inner_join(rated, ann_m, by = c("task", "videoFilename"), suffix = c("", "_coder"), relationship = "many-to-many") |>
+  summarise(agree = mean(label == label_coder), .by = c(model, task, condition, videoFilename))
+
+model_coder <- model_coder_clip |>
+  nest(.by = c(model, task, condition)) |>
+  mutate(est = map_dbl(data, \(d) mean(d$agree)),
+         ci = map(data, \(d) quantile(replicate(params$n_boot, mean(sample(d$agree, replace = TRUE))), c(.025, .975))),
+         lo = map_dbl(ci, 1), hi = map_dbl(ci, 2), clips = map_int(data, nrow)) |>
+  select(-data, -ci)
+```
+
+```{r rk-fig-coders, fig.width = 11, fig.height = 5.5}
+model_coder |>
+  ggplot(aes(cond_lab(condition), est, colour = model)) +
+  geom_hline(aes(yintercept = agree), data = coder_coder, linetype = "dashed", colour = "grey40") +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = .5)) +
+  FACETS +
+  scale_colour_manual(values = model_cols, name = NULL) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Agreement with individual coder ratings") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+```{r rk-tbl-coders}
+model_coder |>
+  mutate(cell = sprintf("%.3f [%.3f, %.3f]", est, lo, hi), condition = cond_lab(condition)) |>
+  select(task, model, condition, cell) |>
+  arrange(condition) |> pivot_wider(names_from = condition, values_from = cell) |>
+  left_join(rename(coder_coder, `Coder–coder` = agree), by = "task") |>
+  arrange(task, model) |>
+  kable(digits = 3, caption = "Agreement of each model's top label with individual coder ratings (locomotion merged), 95% clip bootstrap intervals")
+```
+
+## Agreement of each model with itself
+
+How much does each prompt version change a model's answers? Each cell is the share of clips where the model gives the same top label as it does with the no-ranking prompt, with locomotion merged so versions with and without "moving around" are comparable. Low values mean the prompt changes many answers; that alone says nothing about whether the new answers are better.
+
+```{r rk-intra}
+intra <- tops |>
+  filter(view == "Locomotion merged") |>
+  pivot_wider(names_from = condition, values_from = label) |>
+  pivot_longer(-c(view, model, task, videoFilename, instructions), names_to = "condition", values_to = "label", values_drop_na = TRUE) |>
+  summarise(same = mean(label == instructions), .by = c(model, task, condition))
+```
+
+```{r rk-fig-intra, fig.width = 11, fig.height = 5.5}
+intra |>
+  ggplot(aes(cond_lab(condition), same, colour = model)) +
+  geom_point(size = 2.5, position = position_dodge(width = .5)) +
+  FACETS +
+  scale_colour_manual(values = model_cols, name = NULL) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Same top label as with no ranking") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+```{r rk-tbl-intra}
+intra |>
+  mutate(condition = cond_lab(condition)) |> arrange(condition) |>
+  pivot_wider(names_from = condition, values_from = same) |>
+  arrange(task, model) |>
+  kable(digits = 3, caption = "Share of clips where each model's top label matches its no-ranking answer (locomotion merged)")
+```
+
+## Labels qwen and internvl agree on
+
+The model counterpart of *Consensus clips*: on all scored clips, the clips where qwen and internvl give the same top label under the **Ranking** prompt (labels as asked). The bars show each activity's proportion of those clips, so each panel's bars add up to 1, and the number on each bar is how many clips. Activities are ordered by their proportion in do (ties by see). Kimi is left out, as in the α comparison above.
+
+```{r rk-model-consensus, fig.width = 10, fig.height = 5.5}
+AGREE_MODELS <- c("qwen3.8-27b", "internvl3.5-30b-a3b")
+model_agree <- tops |>
+  filter(view == "As asked", condition == "ranking", model %in% AGREE_MODELS) |>
+  pivot_wider(names_from = model, values_from = label) |>
+  mutate(agree = .data[[AGREE_MODELS[1]]] == .data[[AGREE_MODELS[2]]], label = .data[[AGREE_MODELS[1]]])
+agree_counts <- model_agree |>
+  filter(agree) |>
+  count(task, activity = label, name = "agreed_clips") |>
+  mutate(proportion_of_agreed_clips = agreed_clips / sum(agreed_clips), .by = task)
+agree_titles <- model_agree |>
+  summarise(n = sum(agree), total = n(), .by = task) |>
+  mutate(title = sprintf("%s: qwen and internvl agree on %d of %d clips (%.2f)", task, n, total, n / total))
+agree_order <- agree_counts |>
+  select(task, activity, proportion_of_agreed_clips) |>
+  pivot_wider(names_from = task, values_from = proportion_of_agreed_clips, values_fill = 0) |>
+  arrange(do, see) |>
+  pull(activity)
+
+agree_counts |>
+  complete(task, activity, fill = list(agreed_clips = 0, proportion_of_agreed_clips = 0)) |>
+  left_join(select(agree_titles, task, title), by = "task") |>
+  mutate(activity = factor(activity, agree_order)) |>
+  ggplot(aes(proportion_of_agreed_clips, activity, fill = task)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = if_else(agreed_clips > 0, as.character(agreed_clips), "")), hjust = -0.25, size = 2.6, color = "#3b3b38") +
+  facet_wrap(~title) +
+  scale_fill_manual(values = TASK_COLORS, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(x = "Proportion of the clips qwen and internvl agree on (label: number of clips)", y = NULL) +
+  theme_irr() +
+  theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(color = GRID, linewidth = 0.4))
+```
+
+## Did ranking reduce the low-ranked activities?
+
+The ranking tells the models to prefer any specific activity over the lower tiers: for do, walking and crawling, being moved around, looking around, "other" and "no activity"; if the models follow it, the share of clips whose top label is in a lower tier should fall from the no-ranking prompt. It looks like that is not happening in practice, especially for the activities the child is doing. Two TODOs: one is to try to make sure the model understands the ranking (maybe it just needs to be the ranked afterwards version) and adding more discrete rankings.
+
+```{r rk-low-tier}
+low_tier <- tops |>
+  filter(view == "As asked") |>
+  mutate(low = tier_of(label, task[1]) > 1, .by = task) |>
+  summarise(low_share = mean(low), clips = n(), .by = c(model, task, condition))
+coder_low <- rk_ann |>
+  mutate(low = tier_of(label, task[1]) > 1, .by = task) |>
+  summarise(low_share = mean(low), .by = task)
+# Which lower tiers make up the share, averaged over models
+low_by_tier <- tops |>
+  filter(view == "As asked") |>
+  mutate(tier = tier_of(label, task[1]), .by = task) |>
+  filter(tier > 1) |>
+  mutate(tier_labels = map2_chr(tier, task, \(t, k) paste(unlist(PRIORITY[[k]][[t]]), collapse = ", "))) |>
+  count(model, task, condition, tier, tier_labels) |>
+  left_join(distinct(low_tier, model, task, condition, clips), by = c("model", "task", "condition")) |>
+  summarise(share = mean(n / clips), .by = c(task, condition, tier, tier_labels))
+```
+
+```{r rk-fig-low-tier, fig.width = 11, fig.height = 5.5}
+low_tier |>
+  ggplot(aes(cond_lab(condition), low_share, colour = model)) +
+  geom_hline(aes(yintercept = low_share), data = coder_low, linetype = "dashed", colour = "grey40") +
+  geom_point(size = 2.5, position = position_dodge(width = .5)) +
+  FACETS +
+  scale_colour_manual(values = model_cols, name = NULL) +
+  labs(x = NULL, y = "Proportion of clips with a low-ranked top label", caption = "Dashed: coders on the rated main-v1 clips") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+
+# WIP: Gemini check
+
+Gemini labelled the same clips with one label per clip and no probabilities, in two sets:
+
+- **50 clips**: 50 rated main-v1 clips, labelled by gemini-2.5-flash, gemini-3.8-flash and gemini-4-hydrogen with one prompt per task (`r5_play` for do, `r5_all_play` for see).
+- **1000 clips**: the 1000 clips of the ranking section (including those 50), labelled by gemini-3.8-flash with two prompts per task (do: `r5_play`, `r6_play_read`; see: `r5_all_play`, `r7_nosocial`).
+
+Gemini's prompts use a different label set from the coders'. They have no walking, crawling, being moved around, looking around, other or no activity. Instead they add *transition*, *booksharing* and *playing with non-toy object* (see also has *playing with object*), and drop the household, nature and instrument kinds of play. So results come in two views:
+
+- **As labelled**: exact label match. Gemini can never match a clip the coders called looking around, other or no activity.
+- **Harmonised**: both sides are mapped onto shared labels before comparing:
+  - every *playing with …* except *playing without object* → *playing with object*
+  - *booksharing* → *reading time*
+  - *transition*, walking, crawling, being moved around and looking around → *transition / moving*
+
+  The mapping is my guess at the prompts' intent. *Other* and *no activity* stay as they are, so Gemini still can't match those clips.
+
+```{r gem-setup}
+GEM_FILES <- c(`50 clips` = "data/gemini_annotations_50clips.csv", `1000 clips` = "data/gemini_annotations_1000clips.csv")
+gem <- map_dfr(GEM_FILES, \(f) read_csv(f, show_col_types = FALSE), .id = "set")
+GEM_MODELS <- c("gemini-2.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen")
+GEM_VIEWS <- c("As labelled", "Harmonised")
+gem_view_cols <- setNames(CAT[1:2], GEM_VIEWS)
+gem_cols <- setNames(CAT[c(3, 2, 6)], GEM_MODELS)
+
+harmonise <- function(x) case_when(
+  str_starts(x, "playing with ") ~ "playing with object",
+  x == "booksharing" ~ "reading time",
+  x %in% c("transition", "walking", "crawling", "being moved around", "looking around") ~ "transition / moving",
+  .default = x)
+# Every rater-label table in both views
+gem_views <- \(d, cols = "label") bind_rows(`As labelled` = d, Harmonised = mutate(d, across(all_of(cols), harmonise)), .id = "view") |>
+  mutate(view = factor(view, GEM_VIEWS))
+
+gem_coders <- rk_ann   # main-v1 coder labels: videoFilename, annotatorName, task, label
+
+# Per clip: how a rater's label compares with the clip's coder labels
+# agree = share of the clip's coders it matches; any = matches at least one; plurality = among the most chosen labels;
+# consensus = the clip has an activity at least 80% of coders chose, and the rater gave it (NA on clips without one)
+clip_scores <- function(rater, coders, by) {
+  coders |>
+    summarise(labels = list(label), .by = all_of(c(setdiff(by, "rater"), "videoFilename"))) |>
+    inner_join(rater, by = c(setdiff(by, "rater"), "videoFilename"), relationship = "many-to-many") |>
+    score_labels()
+}
+# Per-clip scores of a label r against coder labels l (see clip_scores)
+score_labels <- function(d) mutate(d,
+  agree = map2_dbl(labels, label, \(l, r) mean(l == r)),
+  any = map2_dbl(labels, label, \(l, r) as.numeric(r %in% l)),
+  plurality = map2_dbl(labels, label, \(l, r) { tb <- table(l); as.numeric(r %in% names(tb)[tb == max(tb)]) }),
+  consensus = map2_dbl(labels, label, \(l, r) { tb <- table(l); if (max(tb) / length(l) >= 0.8) as.numeric(r == names(which.max(tb))) else NA }))
+# Leave-one-out coders: each coder scored against the other coders on the clip, in both views
+loo_scores <- function(coders) {
+  gem_views(coders) |>
+    nest(.by = view) |>
+    mutate(s = map(data, \(d) d |>
+      rename(coder = annotatorName) |>
+      inner_join(d, by = c("task", "videoFilename"), suffix = c("", "_other"), relationship = "many-to-many") |>
+      filter(coder != annotatorName) |>
+      summarise(labels = list(label_other), label = first(label), .by = c(task, videoFilename, coder)) |>
+      mutate(rater = "Coder (left out)") |>
+      score_labels())) |>
+    select(-data) |> unnest(s)
+}
+GEM_METRICS <- c(agree = "Agreement with individual coders", any = "Any coder match", plurality = "Plurality match", consensus = "Consensus match")
+# Clip bootstrap of each metric's mean (consensus over the consensus clips in each draw)
+boot_metrics <- function(s, by, n_boot = params$n_boot) {
+  s |>
+    nest(.by = all_of(by)) |>
+    mutate(res = map(data, \(d) {
+      m <- as.matrix(d[names(GEM_METRICS)])
+      b <- replicate(n_boot, colMeans(m[sample(nrow(m), replace = TRUE), , drop = FALSE], na.rm = TRUE))
+      tibble(metric = names(GEM_METRICS), est = colMeans(m, na.rm = TRUE),
+             lo = apply(b, 1, quantile, .025, na.rm = TRUE), hi = apply(b, 1, quantile, .975, na.rm = TRUE),
+             clips = c(rep(nrow(m), 3), sum(!is.na(m[, "consensus"]))))
+    })) |>
+    select(-data) |> unnest(res) |>
+    mutate(metric = factor(GEM_METRICS[metric], GEM_METRICS))
+}
+gem_task_lab <- labeller(task = c(do = "Do", see = "See"))
+```
+
+## 50 clips: three Gemini models against the coders
+
+Each Gemini model's label on a clip is compared with that clip's coders (4 or 5 per clip):
+
+- **Agreement with individual coders**: the share of the clip's coders whose label it matches.
+- **Any coder match**: the share of clips where at least one coder gave that label.
+- **Plurality match**: the share of clips where it gave the most chosen label (any of them, if tied).
+- **Consensus match**: on clips where at least 80% of the coders agree, the share where it gave the consensus label.
+
+For comparison, the open models (qwen, internvl, kimi) are scored on the same 50 clips with their top label from the main analysis prompt (*No ranking* in the ranking section). **Coder (left out)** scores each coder against the other coders on the clip, so its "agreement" is the coders' pairwise agreement. Its consensus is taken over the remaining coders, which is not quite the same set of clips. Error bars are 95% bootstrap intervals over the 50 clips.
+
+```{r gem-50}
+g50 <- filter(gem, set == "50 clips") |> transmute(rater = model, task, videoFilename, label)
+clips50 <- distinct(g50, task, videoFilename)
+open50 <- tops |>
+  filter(view == "As asked", condition == "instructions") |>
+  semi_join(clips50, by = c("task", "videoFilename")) |>
+  transmute(rater = model, task, videoFilename, label)
+coders50 <- semi_join(gem_coders, clips50, by = c("task", "videoFilename"))
+
+rater_scores50 <- gem_views(bind_rows(g50, open50)) |>
+  nest(.by = view) |>
+  mutate(s = map2(data, view, \(d, v) clip_scores(d, gem_views(coders50) |> filter(view == v) |> select(-view), by = c("task", "rater")))) |>
+  select(-data) |> unnest(s)
+loo50 <- loo_scores(coders50)
+
+RATERS50 <- c(GEM_MODELS, names(MODEL_COLORS), "Coder (left out)")
+res50 <- bind_rows(rater_scores50, loo50) |>
+  boot_metrics(by = c("view", "task", "rater")) |>
+  mutate(rater = factor(rater, rev(RATERS50)))
+```
+
+```{r gem-fig-50, fig.width = 11, fig.height = 6.5}
+res50 |>
+  ggplot(aes(est, rater, colour = view)) +
+  geom_pointrange(aes(xmin = lo, xmax = hi), position = position_dodge(width = .6), size = .3) +
+  facet_grid(task ~ metric, labeller = gem_task_lab) +
+  scale_colour_manual(values = gem_view_cols, name = NULL) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, .25)) +
+  labs(x = NULL, y = NULL, title = "50 clips: Gemini and the open models against the coders") +
+  theme_irr() +
+  theme(panel.grid.major.x = element_line(color = GRID, linewidth = 0.4), panel.grid.major.y = element_blank())
+```
+
+```{r gem-tbl-50}
+res50 |>
+  mutate(cell = sprintf("%.2f [%.2f, %.2f]", est, lo, hi), rater = factor(rater, RATERS50)) |>
+  select(view, task, rater, metric, cell) |>
+  pivot_wider(names_from = metric, values_from = cell) |>
+  arrange(view, task, rater) |>
+  show_table(page_length = 20)
+```
+
+What the Gemini models label the 50 clips, next to what the coders chose. Each cell is a proportion of the task's labels, so each column adds up to 1 within a task:
+
+```{r gem-labels-50}
+bind_rows(g50, transmute(coders50, rater = "Coders", task, videoFilename, label)) |>
+  count(task, rater, label) |>
+  mutate(p = n / sum(n), .by = c(task, rater)) |>
+  select(-n) |>
+  pivot_wider(names_from = rater, values_from = p, values_fill = 0) |>
+  select(task, label, Coders, any_of(GEM_MODELS)) |>
+  arrange(task, desc(Coders)) |>
+  show_table(digits = 2, page_length = 25)
+```
+
+The three Gemini models with each other: the share of clips where each pair gives the same label, and Krippendorff's α with the three models as raters.
+
+```{r gem-50-between}
+gem_pairs50 <- gem_views(g50) |>
+  nest(.by = c(view, task)) |>
+  mutate(res = map(data, \(d) {
+    w <- pivot_wider(d, names_from = rater, values_from = label)
+    pr <- combn(GEM_MODELS, 2, simplify = FALSE)
+    bind_rows(map_dfr(pr, \(p) tibble(comparison = paste(str_remove(p, "gemini-"), collapse = " – "), value = mean(w[[p[1]]] == w[[p[2]]]))),
+              tibble(comparison = "α (all three)", value = alpha_nominal(rk_count_matrix(rename(d, model = rater)))))
+  })) |>
+  select(-data) |> unnest(res)
+gem_pairs50 |>
+  pivot_wider(names_from = comparison, values_from = value) |>
+  arrange(view, task) |>
+  knitr::kable(digits = 2, caption = "Agreement between the Gemini models on the 50 clips")
+```
+
+## 1000 clips: gemini-3.8-flash and the open models
+
+gemini-3.8-flash labelled the 1000 ranking clips with two prompts per task. Each panel shows the share of clips where Gemini's label matches each open model's top label, under the open models' **No ranking** and **Ranking** prompts. The grey diamond is qwen against internvl for reference, under the same prompt. Error bars are 95% bootstrap intervals over clips.
+
+```{r gem-1000}
+g1k <- filter(gem, set == "1000 clips", model == "gemini-3.8-flash") |> transmute(version, task, videoFilename, label)
+OPEN_CONDS <- c(instructions = "No ranking", ranking = "Ranking")
+open1k <- tops |>
+  filter(view == "As asked", condition %in% names(OPEN_CONDS)) |>
+  semi_join(distinct(g1k, task, videoFilename), by = c("task", "videoFilename")) |>
+  select(model, condition, task, videoFilename, label)
+
+boot_mean <- \(x) { b <- replicate(params$n_boot, mean(sample(x, replace = TRUE))); tibble(est = mean(x), lo = quantile(b, .025), hi = quantile(b, .975), clips = length(x)) }
+
+gem_vs_open <- inner_join(gem_views(g1k), gem_views(open1k), by = c("view", "task", "videoFilename"), suffix = c("", "_open"),
+                          relationship = "many-to-many") |>
+  summarise(boot_mean(label == label_open), .by = c(view, task, version, model, condition))
+qwen_internvl <- gem_views(open1k) |>
+  filter(model %in% c("qwen3.8-27b", "internvl3.5-30b-a3b")) |>
+  pivot_wider(names_from = model, values_from = label) |>
+  summarise(boot_mean(`qwen3.8-27b` == `internvl3.5-30b-a3b`), .by = c(view, task, condition))
+```
+
+```{r gem-fig-1000, fig.width = 11, fig.height = 6}
+gem_vs_open |>
+  mutate(condition = factor(OPEN_CONDS[condition], OPEN_CONDS), x = paste(version, "vs", condition)) |>
+  ggplot(aes(est, x, colour = model)) +
+  geom_point(aes(est, paste("qwen vs internvl,", factor(OPEN_CONDS[condition], OPEN_CONDS))),
+             data = qwen_internvl, colour = "grey45", shape = 18, size = 3) +
+  geom_errorbarh(aes(xmin = lo, xmax = hi, y = paste("qwen vs internvl,", factor(OPEN_CONDS[condition], OPEN_CONDS))),
+                 data = qwen_internvl, colour = "grey45", height = 0, inherit.aes = FALSE) +
+  geom_pointrange(aes(xmin = lo, xmax = hi), position = position_dodge(width = .6), size = .3) +
+  facet_grid(task ~ view, scales = "free_y", labeller = gem_task_lab) +
+  scale_colour_manual(values = MODEL_COLORS, name = NULL) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, .2)) +
+  labs(x = "Same label", y = NULL, title = "1000 clips: gemini-3.8-flash against the open models' top labels") +
+  theme_irr() +
+  theme(panel.grid.major.x = element_line(color = GRID, linewidth = 0.4), panel.grid.major.y = element_blank())
+```
+
+How much does Gemini's prompt change its answers? The share of the 1000 clips where gemini-3.8-flash gives the same label under its two prompts:
+
+```{r gem-1000-self}
+gem_views(g1k) |>
+  nest(.by = c(view, task)) |>
+  mutate(res = map(data, \(d) {
+    w <- pivot_wider(d, names_from = version, values_from = label); v <- sort(unique(d$version))
+    tibble(prompts = paste(v, collapse = " vs "), same = mean(w[[v[1]]] == w[[v[2]]]))
+  })) |>
+  select(-data) |> unnest(res) |>
+  arrange(view, task) |>
+  knitr::kable(digits = 3, caption = "gemini-3.8-flash: same label under both of its prompts")
+```
+
+On the clips the coders rated (200 of the 1000), gemini-3.8-flash's two prompts are scored with the same metrics as the 50-clip check, next to the open models' **Ranking** prompt. **Coder (left out)** is the reference as above.
+
+```{r gem-1000-coders, fig.width = 11, fig.height = 6.5}
+rated1k <- semi_join(distinct(g1k, task, videoFilename), distinct(gem_coders, task, videoFilename), by = c("task", "videoFilename"))
+raters1k <- bind_rows(
+  g1k |> semi_join(rated1k, by = c("task", "videoFilename")) |> transmute(rater = paste("gemini-3.8-flash,", version), task, videoFilename, label),
+  open1k |> filter(condition == "ranking") |> semi_join(rated1k, by = c("task", "videoFilename")) |> transmute(rater = model, task, videoFilename, label))
+coders1k <- semi_join(gem_coders, rated1k, by = c("task", "videoFilename"))
+loo1k <- loo_scores(coders1k)
+res1k <- gem_views(raters1k) |>
+  nest(.by = view) |>
+  mutate(s = map2(data, view, \(d, v) clip_scores(d, gem_views(coders1k) |> filter(view == v) |> select(-view), by = c("task", "rater")))) |>
+  select(-data) |> unnest(s) |>
+  bind_rows(loo1k) |>
+  boot_metrics(by = c("view", "task", "rater"))
+RATERS1K <- c(sort(unique(raters1k$rater[str_starts(raters1k$rater, "gemini")])), names(MODEL_COLORS), "Coder (left out)")
+
+res1k |>
+  mutate(rater = factor(rater, rev(RATERS1K))) |>
+  filter(!is.na(rater)) |>
+  ggplot(aes(est, rater, colour = view)) +
+  geom_pointrange(aes(xmin = lo, xmax = hi), position = position_dodge(width = .6), size = .3) +
+  facet_grid(task ~ metric, scales = "free_y", labeller = gem_task_lab) +
+  scale_colour_manual(values = gem_view_cols, name = NULL) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, .25)) +
+  labs(x = NULL, y = NULL, title = "Rated clips: gemini-3.8-flash and the open models (Ranking prompt) against the coders") +
+  theme_irr() +
+  theme(panel.grid.major.x = element_line(color = GRID, linewidth = 0.4), panel.grid.major.y = element_blank())
+```
+
+What gemini-3.8-flash labels across the 1000 clips under each prompt, next to the open models' top labels under the **Ranking** prompt (labels as given, proportions of each column's clips):
+
+```{r gem-labels-1000}
+bind_rows(transmute(g1k, rater = paste("gemini,", version), task, label),
+          open1k |> filter(condition == "ranking") |> transmute(rater = model, task, label)) |>
+  count(task, rater, label) |>
+  mutate(p = n / sum(n), .by = c(task, rater)) |>
+  select(-n) |>
+  pivot_wider(names_from = rater, values_from = p, values_fill = 0) |>
+  arrange(task, desc(rowSums(across(where(is.numeric))))) |>
+  show_table(digits = 2, page_length = 30)
 ```

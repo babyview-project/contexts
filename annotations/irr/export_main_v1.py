@@ -1,4 +1,5 @@
-"""Export main-v1 annotations, practice attempts, gold labels and attention checks to CSVs for irr.qmd.
+"""Export main-v1 annotations, practice attempts, coders' login times, clip assignments, gold labels and attention
+checks to CSVs for irr.qmd.
 
 Run from anywhere: python annotations/irr/export_main_v1.py. Reads MONGODB_URI from annotations/.env.
 """
@@ -26,8 +27,21 @@ def main():
     db = client.get_default_database(default="activity_annotations")
     ann = pd.DataFrame(list(db.annotations.find({"batch": BATCH}, {"_id": 0})))
     att = pd.DataFrame(list(db.trainingattempts.find({"batch": BATCH}, {"_id": 0, "results": 0})))
-    client.close()
     assert not ann.empty, f"no annotations in batch {BATCH}"
+    # Users and assignments have no batch field: keep the coders who annotated in this batch.
+    # User.createdAt is the coder's first login; Assignment.createdAt is when they first opened the main task
+    # (after passing practice) and videos is the order their main clips were shown in
+    names = sorted(ann["annotatorName"].unique())
+    users = pd.DataFrame(list(db.users.find({"name": {"$in": names}}, {"_id": 0, "name": 1, "createdAt": 1})))
+    assignments = list(db.assignments.find({"annotatorName": {"$in": names}}, {"_id": 0}))
+    client.close()
+    users = users.rename(columns={"name": "annotatorName", "createdAt": "firstLoginAt"})[["annotatorName", "firstLoginAt"]]
+    assignments = pd.DataFrame(
+        [{"annotatorName": a["annotatorName"], "taskType": a["taskType"], "position": i + 1, "videoFilename": v,
+          "assignedAt": a.get("createdAt")}
+         for a in assignments for i, v in enumerate(a.get("videos", []))],
+        columns=["annotatorName", "taskType", "position", "videoFilename", "assignedAt"],
+    )
 
     # Annotations from before taskType existed count as 'do' (as in lib/store.js)
     ann["taskType"] = ann["taskType"].fillna("do")
@@ -62,7 +76,8 @@ def main():
     )
 
     OUT.mkdir(exist_ok=True)
-    for name, df in [("annotations", ann), ("training_attempts", att), ("gold_standards", gold), ("attention_checks", checks)]:
+    for name, df in [("annotations", ann), ("training_attempts", att), ("users", users), ("assignments", assignments),
+                     ("gold_standards", gold), ("attention_checks", checks)]:
         df.to_csv(OUT / f"{name}.csv", index=False)
         print(f"{name}.csv: {len(df)} rows")
 

@@ -2,13 +2,21 @@
 # A "count matrix" is a clips × labels matrix: how many coders gave each label to each clip.
 
 library(tidyverse)
+library(RColorBrewer)
 
 FIELDS <- c(activity = "Primary activity", anyoneInteracting = "Anyone interacting")
 TASKS <- c("do", "see")
 
-# Categorical slots 1-3 of the dataviz reference palette; do and see keep their colors throughout
-TASK_COLORS <- c(do = "#2a78d6", see = "#eb6834", "do, looking around = no activity" = "#1baf7a")
-FIELD_COLORS <- c("Primary activity" = "#2a78d6", "Anyone interacting" = "#eb6834")
+# RColorBrewer palettes: RdBu for diverging, Blues for sequential, Set1 red for highlights. Categories use Dark2
+# and Set1 with every orange-ish hue left out (Dark2 orange, gold, brown; Set1 orange, yellow, brown):
+# teal, purple, green, pink (Dark2), blue, red (Set1). do and see keep slots 1-2 throughout; models take 4-6
+CAT <- c(brewer.pal(8, "Dark2")[c(1, 3, 5, 4)], brewer.pal(9, "Set1")[c(2, 1)])
+RDBU <- brewer.pal(11, "RdBu")
+BLUES <- brewer.pal(9, "Blues")
+HIGHLIGHT <- brewer.pal(9, "Set1")[1]
+options(ggplot2.discrete.colour = CAT, ggplot2.discrete.fill = CAT)
+TASK_COLORS <- c(do = CAT[1], see = CAT[2], "do, looking around = no activity" = CAT[3])
+FIELD_COLORS <- c("Primary activity" = CAT[1], "Anyone interacting" = CAT[2])
 GRID <- "#e8e7e3"
 REF <- "#9a9992"
 
@@ -210,21 +218,50 @@ confusion_matrix <- function(mains, source, field) {
   order_confusion(m)
 }
 
-order_confusion <- function(m) {
-  # Labels ordered by how often each was chosen, the same on both axes; labels only one axis has go last.
-  # Empty rows and columns are dropped
+order_confusion <- function(m, method = getOption("confusion_order", "cluster")) {
+  # The same label order on both axes; labels only one axis has go last (by frequency). Empty rows and columns
+  # are dropped. method "frequency": most chosen first. method "cluster": average-linkage hierarchical
+  # clustering of the labels both axes have, on how often each pair is confused, so labels people mix up sit
+  # together (see cluster_labels for the similarity); within each merge the more often chosen branch goes first
   freq <- rowSums(m) + colSums(m)
-  shared <- rowSums(m) > 0 & colSums(m) > 0
-  order <- c(names(sort(freq[shared], decreasing = TRUE)), names(sort(freq[!shared], decreasing = TRUE)))
+  shared <- names(which(rowSums(m) > 0 & colSums(m) > 0))
+  shared <- shared[shared %in% colnames(m)]
+  by_freq <- \(x) names(sort(freq[x], decreasing = TRUE))
+  first <- if (method == "cluster" && length(shared) > 2) cluster_labels(m[shared, shared], freq[shared]) else by_freq(shared)
+  order <- c(first, by_freq(setdiff(names(freq), first)))
   m[intersect(order, names(which(rowSums(m) > 0))), intersect(order, names(which(colSums(m) > 0))), drop = FALSE]
+}
+
+cluster_labels <- function(m, freq, on = getOption("confusion_cluster_on", "proportion")) {
+  # Leaf order of an average-linkage clustering on symmetric confusability (diagonal ignored).
+  # on "proportion": (P_ij + P_ji) / 2 with P the row proportions, i.e. how often an answer of i goes to j,
+  # averaged over both directions. on "count": (m_ij + m_ji) / sqrt(total_i · total_j)
+  sim <- if (on == "proportion") {
+    pr <- m / rowSums(m)
+    (pr + t(pr)) / 2
+  } else {
+    tot <- rowSums(m) + colSums(m)
+    (m + t(m)) / sqrt(outer(tot, tot))
+  }
+  diag(sim) <- 1
+  h <- hclust(as.dist(1 - pmin(sim, 1)), method = "average")
+  labels(reorder(as.dendrogram(h), -freq, agglo.FUN = sum))
+}
+
+apply_order <- function(m, lab) {
+  # m with rows and columns in the order lab, labels not in lab after it; empty rows and columns dropped
+  r <- c(intersect(lab, rownames(m)), setdiff(rownames(m), lab))
+  k <- c(intersect(lab, colnames(m)), setdiff(colnames(m), lab))
+  m <- m[r, k, drop = FALSE]
+  m[rowSums(m) > 0, colSums(m) > 0, drop = FALSE]
 }
 
 plot_confusion <- function(m, kind, title, xlab, ylab) {
   # Heatmap of counts, row proportions or PMI for a labels × labels matrix
   vals <- switch(kind,
-    count = m,
-    proportion = m / rowSums(m),
-    pmi = ifelse(m > 0, log2(m * sum(m) / outer(rowSums(m), colSums(m))), NA)
+                 count = m,
+                 proportion = m / rowSums(m),
+                 pmi = ifelse(m > 0, log2(m * sum(m) / outer(rowSums(m), colSums(m))), NA)
   )
   df <- as_tibble(as.table(vals), .name_repair = ~ c("row", "col", "value")) |>
     mutate(raw = as.vector(m), row = factor(row, rev(rownames(m))), col = factor(col, colnames(m)))
@@ -238,12 +275,12 @@ plot_confusion <- function(m, kind, title, xlab, ylab) {
     theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank(), legend.position = "right")
   if (kind == "pmi") {
     lim <- max(abs(df$value), na.rm = TRUE)
-    p + scale_fill_gradient2(low = "#2a78d6", mid = "#f0efec", high = "#e34948", limits = c(-lim, lim), na.value = "white")
+    p + scale_fill_gradient2(low = RDBU[10], mid = RDBU[6], high = RDBU[2], limits = c(-lim, lim), na.value = "white")
   } else {
     label <- if (kind == "proportion") sprintf("%.2f", df$value) else
       ifelse(df$value < 0.05, "<0.1", ifelse(df$value < 10, sprintf("%.1f", df$value), sprintf("%.0f", df$value)))
-    p + scale_fill_gradientn(colors = c("#ffffff", "#2a78d6", "#0d3a73"), limits = c(0, NA)) +
-      geom_text(data = mutate(df, label = label) |> filter(raw > 0),
+    p + scale_fill_gradientn(colors = c("#ffffff", BLUES[-1]), limits = c(0, NA)) +
+      geom_text(data = mutate(df, label = label) |> filter(raw > 0, kind != "proportion" | value >= 0.005),
                 aes(label = label, color = value > 0.55 * top), size = 2.3, show.legend = FALSE) +
       scale_color_manual(values = c(`TRUE` = "white", `FALSE` = "#3b3b38"))
   }
@@ -253,8 +290,8 @@ plot_confusion <- function(m, kind, title, xlab, ylab) {
 # Each model scored every label for every main clip (inference/vlm_label_scoring.py). Its prediction is the
 # argmax label; prob is its softmax over the label set.
 
-# Categorical slots 4, 5 and 7 of the dataviz reference palette, so do and see keep blue and orange
-MODEL_COLORS <- c("qwen3.8-27b" = "#eda100", "internvl3.5-30b-a3b" = "#e87ba4", "kimi-vl-a3b" = "#6250d6")
+# CAT slots 5, 4 and 6, so do and see keep slots 1 and 2
+MODEL_COLORS <- c("qwen3.8-27b" = CAT[5], "internvl3.5-30b-a3b" = CAT[4], "kimi-vl-a3b" = CAT[6])
 CODERS <- "coders (each other)"
 BASELINE <- "most frequent label (no video)"
 RATER_COLORS <- c(setNames("#3b3b38", CODERS), setNames("#9a9992", BASELINE), MODEL_COLORS)
@@ -270,6 +307,48 @@ one_hot <- function(p) {
   top <- p * 0
   top[cbind(seq_len(nrow(p)), max.col(p, "first"))] <- 1
   top
+}
+
+# A model's answers on each clip: its top label as 1 ("top"), or its whole probability distribution ("probability")
+MODEL_ANSWERS <- c("top", "probability")
+model_answers <- function(p, by) switch(match.arg(by, MODEL_ANSWERS), top = one_hot(p), probability = p)
+
+model_confusion <- function(n, p, by) {
+  # Coders × model: rows are the coders' labels (a clip's coders split its weight 1), columns the model's answers
+  crossprod(n / rowSums(n), model_answers(p, by))
+}
+
+model_own_confusion <- function(p) {
+  # Model × model, each clip weighted 1: cell (i, j) sums p_i · p_j over clips, the exact probability that two
+  # independent draws from the model's distribution give i then j (computed directly, nothing is sampled).
+  # The model's version of the coders' coincidence matrix (with top labels it would be all diagonal)
+  crossprod(p)
+}
+
+entropy_bits <- function(q) -rowSums(ifelse(q > 0, q * log2(q), 0))
+
+clip_uncertainty <- function(n, probs) {
+  # Per clip and model: how much the coders disagree (entropy of their label shares, in bits) next to how
+  # unsure the model is (entropy of its distribution), and the model's surprisal at the coders' labels
+  share <- n / rowSums(n)
+  map_dfr(names(probs), \(m) tibble(
+    model = m, videoFilename = rownames(n), coders = as.integer(rowSums(n)), coder_entropy = entropy_bits(share),
+    model_entropy = entropy_bits(probs[[m]]), surprisal = -rowSums(share * log2(pmax(probs[[m]], 1e-12)))))
+}
+
+uncertainty_correlation <- function(u, n_boot = 1000, seed = 0) {
+  # Spearman ρ between coder entropy and model entropy across clips, per model, with a bootstrap 95% CI over clips
+  set.seed(seed)
+  clips <- unique(u$videoFilename)
+  draws <- replicate(n_boot, sample(length(clips), replace = TRUE), simplify = FALSE)
+  map_dfr(split(u, u$model)[unique(u$model)], \(d) {
+    d <- d[match(clips, d$videoFilename), ]
+    rho <- function(i) suppressWarnings(cor(d$coder_entropy[i], d$model_entropy[i], method = "spearman"))
+    b <- map_dbl(draws, rho)
+    tibble(model = d$model[1], clips = nrow(d), rho = rho(seq_len(nrow(d))),
+           rho_lo = quantile(b, 0.025, na.rm = TRUE), rho_hi = quantile(b, 0.975, na.rm = TRUE),
+           mean_coder_entropy = mean(d$coder_entropy), mean_model_entropy = mean(d$model_entropy))
+  })
 }
 
 model_inputs <- function(main, models, task, coarse) {
@@ -290,18 +369,27 @@ model_inputs <- function(main, models, task, coarse) {
   list(n = align_labels(n, labels), probs = probs[intersect(names(MODEL_COLORS), names(probs))])
 }
 
-rater_stats <- function(n, top = NULL, p = NULL) {
+rater_stats <- function(n, top = NULL, p = NULL, threshold = 0.1) {
   # Agreement and κ of a rater with the coders on each clip; top = NULL means coders vs. each other.
   # The rest are for a rater with predictions: match with the coders' plurality (clips with one) and
-  # consensus (≥80% of coders) label, and mean surprisal of the coders' labels under p
+  # consensus (≥80% of coders) label; any-coder match, the share of clips where at least one coder chose
+  # the rater's label; on consensus clips, the share where p gives the consensus label more than `threshold`,
+  # with the mean number of labels above it; and mean surprisal of the coders' labels under p
   share <- n / rowSums(n)
-  if (is.null(top)) return(c(agreement = pairwise_agreement(n), kappa = matrix_kappa(coincidence(n))))
+  m <- rowSums(n)
+  if (is.null(top)) return(c(agreement = pairwise_agreement(n), kappa = matrix_kappa(coincidence(n)),
+                             # a coder's label chosen by at least one other coder on the clip, each clip weighted 1
+                             any_coder_match = mean(rowSums(n * (n > 1)) / m)))
   hit <- rowSums(top * share)
   plural <- rowSums(n == apply(n, 1, max)) == 1
   cons <- apply(share, 1, max) >= 0.8
+  cons_label <- max.col(n, "first")
   c(agreement = mean(hit), kappa = matrix_kappa(cross_task(top, n)),
     plurality_match = mean(hit[plural] == apply(share[plural, , drop = FALSE], 1, max)),
     consensus_match = mean(hit[cons] >= 0.8),
+    any_coder_match = mean(hit > 0),
+    consensus_above_threshold = if (is.null(p)) NA else mean(p[cbind(which(cons), cons_label[cons])] > threshold),
+    labels_above_threshold = if (is.null(p)) NA else mean(rowSums(p > threshold)),
     surprisal_bits = if (is.null(p)) NA else sum(n * -log2(p)) / sum(n))
 }
 
@@ -437,42 +525,80 @@ offdiag_r <- function(a, b, rows) {
   cor(a[off], b[off])
 }
 
-confusion_similarity <- function(n, probs, min_answers = 10, n_split = 200, seed = 0) {
+SIMILARITY_COMPARISONS <- c("coders vs. coders (reference)", "model, two halves of clips", "model's own confusion, two halves of clips",
+                            "coders vs. model (top label)", "coders vs. model (probabilities)", "coders vs. model's own confusion",
+                            "model vs. model")
+SIMILARITY_COLORS <- setNames(c("#3b3b38", CAT[4], CAT[2], CAT[1], CAT[5], CAT[3], CAT[6]), SIMILARITY_COMPARISONS)
+
+# Shown by default: the reference and the model's own matrix (two halves, and against the coders)
+SIMILARITY_DEFAULT <- c("coders vs. coders (reference)", "model's own confusion, two halves of clips", "coders vs. model's own confusion")
+
+confusion_similarity <- function(n, probs, by = "top", min_answers = 10, n_split = 200, seed = 0,
+                                 comparisons = SIMILARITY_COMPARISONS) {
   # How alike two confusion matrices are: r between their off-diagonal row proportions, i.e. where answers go
-  # when they leave the coders' label. The coders' matrix is the coincidence matrix; a model's is coder label ×
-  # prediction. Every comparison splits the clips into two random halves and builds one matrix from each half,
-  # so no clip is in both and every r uses the same amount of data; over n_split splits it gives the mean r and
-  # the middle 95%. Rows are coder labels with ≥ min_answers coder answers
+  # when they leave the coders' label. The coders' matrix is the coincidence matrix. A model has three:
+  # coder label × prediction by its top label ("(top)"), the same spread by its probabilities ("(probabilities)"),
+  # and its own matrix (model_own_confusion, "(own)"), the closest match to the coders' design. Coders are compared
+  # with all three. "Two halves" and model vs. model use the coder × prediction matrix chosen by `by`, plus the own
+  # matrix for two halves. Every comparison splits the clips into two random halves and builds one matrix from each
+  # half, so no clip is in both and every r uses the same amount of data; over n_split splits it gives the mean r and
+  # the middle 95%. Rows are coder labels with ≥ min_answers coder answers. Only `comparisons` are computed
   set.seed(seed)
   rows <- colnames(n)[colSums(n) >= min_answers]
-  mats <- function(i) c(list(coders = coincidence(n[i, , drop = FALSE])),
-                        map(probs, \(p) crossprod(n[i, , drop = FALSE] / rowSums(n[i, , drop = FALSE]), one_hot(p[i, , drop = FALSE]))))
-  raters <- c("coders", names(probs))
-  pairs <- c(map(raters, \(r) c(r, r)), combn(raters, 2, simplify = FALSE))
+  models <- names(probs)
+  tag <- \(suffix) setNames(paste0(models, " (", suffix, ")"), models)
+  cmp <- SIMILARITY_COMPARISONS
+  pairs <- c(list(list(c("coders", "coders"), cmp[1])),
+             map(models, \(m) list(c(m, m), cmp[2])),
+             map(tag("own"), \(m) list(c(m, m), cmp[3])),
+             map(tag("top"), \(m) list(c("coders", m), cmp[4])),
+             map(tag("probabilities"), \(m) list(c("coders", m), cmp[5])),
+             map(tag("own"), \(m) list(c("coders", m), cmp[6])),
+             if (length(models) > 1) map(combn(models, 2, simplify = FALSE), \(p) list(p, cmp[7])))
+  pairs <- keep(pairs, \(p) p[[2]] %in% comparisons)
+  needed <- unique(unlist(map(pairs, 1)))
+  # Build only the matrices some kept pair uses
+  mats <- function(i) {
+    ni <- n[i, , drop = FALSE]; pr <- map(probs, \(p) p[i, , drop = FALSE])
+    out <- list()
+    if ("coders" %in% needed) out$coders <- coincidence(ni)
+    for (m in models) {
+      if (m %in% needed) out[[m]] <- model_confusion(ni, pr[[m]], by)
+      if (tag("top")[[m]] %in% needed) out[[tag("top")[[m]]]] <- model_confusion(ni, pr[[m]], "top")
+      if (tag("probabilities")[[m]] %in% needed) out[[tag("probabilities")[[m]]]] <- model_confusion(ni, pr[[m]], "probability")
+      if (tag("own")[[m]] %in% needed) out[[tag("own")[[m]]]] <- model_own_confusion(pr[[m]])
+    }
+    out
+  }
   splits <- replicate(n_split, {
     a <- sample(nrow(n), nrow(n) %/% 2)
     A <- mats(a); B <- mats(setdiff(seq_len(nrow(n)), a))
     # Different raters: average both directions (a's matrix from half A vs. b's from half B, and the reverse)
-    map_dbl(pairs, \(p) if (p[1] == p[2]) offdiag_r(A[[p[1]]], B[[p[1]]], rows) else
-      mean(c(offdiag_r(A[[p[1]]], B[[p[2]]], rows), offdiag_r(B[[p[1]]], A[[p[2]]], rows))))
-  })
-  tibble(a = map_chr(pairs, 1), b = map_chr(pairs, 2), r = rowMeans(splits, na.rm = TRUE),
+    map_dbl(pairs, \(pc) { p <- pc[[1]]; if (p[1] == p[2]) offdiag_r(A[[p[1]]], B[[p[1]]], rows) else
+      mean(c(offdiag_r(A[[p[1]]], B[[p[2]]], rows), offdiag_r(B[[p[1]]], A[[p[2]]], rows))) })
+  }) |> matrix(nrow = length(pairs))
+  own <- \(x) str_ends(x, fixed("(own)"))
+  tibble(a = map_chr(pairs, \(p) p[[1]][1]), b = map_chr(pairs, \(p) p[[1]][2]), comparison = map_chr(pairs, 2),
+         r = rowMeans(splits, na.rm = TRUE),
          r_lo = apply(splits, 1, quantile, 0.025, na.rm = TRUE), r_hi = apply(splits, 1, quantile, 0.975, na.rm = TRUE)) |>
-    mutate(comparison = case_when(a == b & a == "coders" ~ "coders vs. coders (reference)", a == b ~ "model, two halves of clips",
-                                  a == "coders" ~ "coders vs. model", TRUE ~ "model vs. model"),
-           pair = if_else(a == b, paste(a, "(two halves)"), paste(a, "vs.", b)), rows = length(rows), .before = 1) |>
-    arrange(factor(comparison, c("coders vs. coders (reference)", "model, two halves of clips", "coders vs. model", "model vs. model")))
+    mutate(pair = case_when(a == b & own(a) ~ str_replace(a, fixed("(own)"), "(own, two halves)"),
+                            a == b ~ paste(a, "(two halves)"), TRUE ~ paste(a, "vs.", b)),
+           rows = length(rows), .before = 1) |>
+    relocate(comparison, .before = 1) |>
+    arrange(factor(comparison, SIMILARITY_COMPARISONS))
 }
 
-confusion_compare <- function(n, probs) {
-  # Row proportions of the coders' matrix and each model's, in the coders' label order, and their difference
+confusion_compare <- function(n, probs, kind = "top") {
+  # Row proportions of the coders' matrix and each model's, in the coders' label order, and their difference.
+  # kind: "top" or "probability" (coders × model, see model_answers) or "own" (the model's own confusion)
   h <- coincidence(n)
   lab <- rownames(order_confusion(h))
   hp <- row_props(h)[lab, lab]
   map_dfr(names(probs), \(m) {
-    mp <- row_props(crossprod(n / rowSums(n), one_hot(probs[[m]])))[lab, lab]
+    mm <- if (kind == "own") model_own_confusion(probs[[m]]) else model_confusion(n, probs[[m]], kind)
+    mp <- row_props(mm)[lab, lab]
     expand_grid(i = seq_along(lab), j = seq_along(lab)) |>
-      mutate(model = m, row_label = lab[i], col_label = lab[j], row_order = i, col_order = j,
+      mutate(kind = kind, model = m, row_label = lab[i], col_label = lab[j], row_order = i, col_order = j,
              coders = hp[cbind(i, j)], model_share = mp[cbind(i, j)], difference = model_share - coders) |>
       select(-i, -j)
   })
@@ -486,7 +612,7 @@ plot_difference <- function(d, title) {
     geom_tile(color = "white", linewidth = 0.4) +
     geom_text(data = filter(d, abs(difference) >= 0.05), aes(label = sprintf("%+.2f", difference)), size = 2.2, color = "#3b3b38") +
     coord_equal() +
-    scale_fill_gradient2(low = "#2a78d6", mid = "#f0efec", high = "#e34948", limits = c(-lim, lim)) +
+    scale_fill_gradient2(low = RDBU[10], mid = RDBU[6], high = RDBU[2], limits = c(-lim, lim)) +
     labs(title = title, x = "Model prediction / other coder", y = "Coders' label", fill = "Model − coders") +
     theme_minimal(base_size = 9) +
     theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank(), legend.position = "right")
@@ -494,20 +620,22 @@ plot_difference <- function(d, title) {
 
 # ---- What would raise reliability ----
 
+conversing_merged <- function(x) if_else(x == "playing without object", "conversing", x)
 play_merged <- function(x) if_else(str_starts(x, "playing"), "playing", x)
 SCHEMES <- list(
   "original labels" = identity,
   "playing … merged into playing" = play_merged,
   "looking around = no activity" = \(x) replace(x, x == "looking around", "no activity"),
-  "both merges" = \(x) replace(play_merged(x), x == "looking around", "no activity"),
-  "both merges + cleaning = other" = \(x) replace(replace(play_merged(x), x == "looking around", "no activity"), x == "cleaning", "other"),
+  "playing without object = conversing" = conversing_merged,
+  "all merges" = \(x) replace(play_merged(conversing_merged(x)), x == "looking around", "no activity"),
+  "all merges + cleaning = other" = \(x) replace(replace(play_merged(conversing_merged(x)), x == "looking around", "no activity"), x == "cleaning", "other"),
   "6 broad categories" = \(x) case_when(
-    str_starts(x, "playing") | x %in% c("drawing", "reading time", "dancing") ~ "play, books, art",
-    x %in% c("walking", "crawling", "being moved around") ~ "moving",
+    x %in% c("conversing", "playing without object", "dancing") ~ "playing without objects",
+    str_starts(x, "playing") | x %in% c("drawing", "reading time", "screen time") ~ "playing with objects",
+    x %in% c("walking", "crawling", "being moved around") ~ "locomotion",
     x %in% c("eating/drinking", "cooking") ~ "food",
-    x %in% c("looking around", "no activity", "other", "conversing") ~ "nothing specific, talk, other",
-    x == "screen time" ~ "screen time",
-    TRUE ~ "care and chores")
+    x %in% c("looking around", "no activity", "other") ~ "nothing specific",
+    TRUE ~ "care")
 )
 
 scheme_alpha <- function(main, f) {
@@ -518,7 +646,7 @@ scheme_alpha <- function(main, f) {
 }
 
 coder_drop_alpha <- function(main, field, ks = 0:6) {
-  # α after leaving out the k coders who agree least with the others on their clips
+  # α and pairwise agreement after leaving out the k coders who agree least with the others on their clips
   d <- mutate(main, label = .data[[field]])
   worst <- d |>
     mutate(m = n(), .by = videoFilename) |>
@@ -529,7 +657,7 @@ coder_drop_alpha <- function(main, field, ks = 0:6) {
   map_dfr(ks, \(k) {
     n <- count_matrix(filter(d, !annotatorName %in% head(worst$annotatorName, k)), "label")
     tibble(coders_dropped = k, dropped = paste(head(worst$annotatorName, k), collapse = ", "), clips = nrow(n),
-           annotations = sum(n), krippendorff_alpha = kripp_alpha(n))
+           annotations = sum(n), krippendorff_alpha = kripp_alpha(n), pairwise_agreement = pairwise_agreement(n))
   })
 }
 
