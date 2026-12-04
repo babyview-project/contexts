@@ -118,6 +118,31 @@
         }
         .add-form .hint { font-size: 12px; color: var(--muted); }
         .more-wrap { text-align: center; margin: 20px 0; }
+        .summary-panel { margin-bottom: 16px; }
+        .summary-panel > summary { font-size: 15px; font-weight: 600; color: var(--text); margin-bottom: 10px; }
+        .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+        .summary-task { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
+        .summary-task.current { border-color: var(--accent); }
+        .summary-task h3 { margin: 0 0 10px; font-size: 16px; }
+        .summary-task h4 { margin: 12px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+        .summary-task .note { font-size: 12px; color: var(--muted); margin: 2px 0 0; }
+        .kv { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+        .kv td, .kv th { padding: 3px 6px 3px 0; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+        .kv th { color: var(--muted); font-weight: 600; font-size: 12px; }
+        .kv td.num, .kv th.num { text-align: right; white-space: nowrap; }
+        .kv tr.sel td { font-weight: 600; }
+        .table-scroll { overflow-x: auto; }
+        .hard-list { margin: 4px 0 0; padding-left: 18px; font-size: 12.5px; }
+        .hard-list li { margin: 2px 0; word-break: break-all; }
+        .vlm { display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; font-size: 13px; align-items: baseline; }
+        .vlm .who { color: var(--muted); font-size: 12px; white-space: nowrap; }
+        .vlm .alt { color: var(--muted); font-size: 12px; }
+        .vlm .match { color: var(--good); font-weight: 700; }
+        .vlm .miss { color: var(--bad); font-weight: 700; }
+        .interaction-line { font-size: 13px; display: flex; gap: 6px; flex-wrap: wrap; }
+        .answers .ok { color: var(--good); }
+        .answers .no { color: var(--bad); }
+        .reasoning { font-size: 13px; margin: 4px 0 0; }
         @media (max-width: 600px) {
             .gallery-grid { grid-template-columns: 1fr; }
             .add-form { grid-template-columns: 1fr; }
@@ -135,10 +160,14 @@
 
     <main id="app">
         <div class="gallery-toolbar">
+            <label data-for="current gold">Version
+                <select id="batch" style="min-width: 240px; font-weight: 600;"></select>
+            </label>
             <label>Source
                 <span class="seg" id="source">
                     <button type="button" data-value="current">Main clips (this app)</button>
-                    <button type="button" data-value="model">All model detections</button>
+                    <button type="button" data-value="gold">Gold standards</button>
+                    <button type="button" data-value="model">Old VideoLLaMA detections (seeing)</button>
                 </span>
             </label>
             <label>Task
@@ -149,6 +178,33 @@
             </label>
             <label>Activity
                 <select id="focus"></select>
+            </label>
+            <label data-for="current">Prompt version (video LLMs)
+                <select id="vlm-cond"></select>
+            </label>
+            <label data-for="current">Video LLMs
+                <select id="vlm-filter">
+                    <option value="">Any</option>
+                    <option value="vs-coders">Most models disagree with the coders' majority</option>
+                    <option value="split">Models disagree with each other</option>
+                    <option value="agree">All models agree</option>
+                    <option value="rated">Rated by the models</option>
+                </select>
+            </label>
+            <label data-for="gold">Sort
+                <select id="sort-gold">
+                    <option value="activity">Hardest activity first</option>
+                    <option value="interaction">Hardest interaction first</option>
+                    <option value="answers">Most practice answers</option>
+                    <option value="name">Filename</option>
+                </select>
+            </label>
+            <label data-for="gold">Gold rows
+                <select id="gold-used">
+                    <option value="">All</option>
+                    <option value="on">In use</option>
+                    <option value="off">Turned off</option>
+                </select>
             </label>
             <label data-for="current">Show clips where
                 <select id="relation-current">
@@ -203,6 +259,7 @@
             <label data-for="current">Sort
                 <select id="sort-current">
                     <option value="agreement">Lowest agreement first</option>
+                    <option value="models">Models least like the coders first</option>
                     <option value="focus">Most answers for the activity</option>
                     <option value="votes">Most answers</option>
                     <option value="name">Filename</option>
@@ -218,9 +275,14 @@
             <label>Search
                 <input type="text" id="search" placeholder="Filename or coder…">
             </label>
-            <label class="check"><input type="checkbox" id="hide-gold"> Hide clips already in gold standards</label>
+            <label class="check" data-for="current model"><input type="checkbox" id="hide-gold"> Hide clips already in gold standards</label>
+            <label class="check" data-for="current"><input type="checkbox" id="show-old"> Show old VideoLLaMA labels</label>
             <button type="button" class="btn btn-small" id="reshuffle" data-for="model">🔀 Reshuffle</button>
         </div>
+        <details class="summary-panel" id="summary-panel" open>
+            <summary>Agreement, video LLM ratings and gold standard difficulty</summary>
+            <div class="summary-grid" id="summary"><p class="muted">Loading…</p></div>
+        </details>
         <p id="source-note" class="source-note"></p>
         <div class="summary-line"><span id="count" class="muted"></span></div>
         <div id="grid" class="gallery-grid"></div>

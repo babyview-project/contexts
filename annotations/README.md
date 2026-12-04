@@ -121,7 +121,25 @@ Changes apply right away; the server rereads `users.json` on each login.
 
 Set `auth.mode` to `"none"` to have coders type their ID instead, with no login. Then anyone with the link can annotate and open the admin page, so use it only for testing.
 
-Prolific or Sona would pass a participant ID in the URL instead. That would be another mode added next to these two.
+## Prolific
+
+Set `auth.mode` to `"prolific"` to recruit on Prolific. Use this study URL:
+
+```
+https://stanford-cogsci.org:3000/experiment/activities.html?PROLIFIC_PID={{%PROLIFIC_PID%}}&STUDY_ID={{%STUDY_ID%}}&SESSION_ID={{%SESSION_ID%}}
+```
+
+Use HTTPS: browsers now show a full-page warning before plain-HTTP sites, and participants return the study. On the stanford-cogsci.org droplet, `credentials/ssl_key.pem` and `credentials/ssl_cert.pem` are symlinks to the domain's Let's Encrypt `privkey.pem` and `fullchain.pem`. Reading them needs the `ssl-cert` group. `npm start` (`scripts/start.sh`) reruns itself under `sg ssl-cert` when the current shell doesn't have the group yet (a shell opened before you joined it), so plain `npm start` is enough.
+
+With no `type` in the link, one study covers both tasks: each participant is given the task with fewer coders so far, picked at random on a tie. To run each task as its own study instead, add `type=do` or `type=see` to the link.
+
+- **No passwords for participants.** The Prolific ID in the link logs them in, and reopening the link brings them back to their own progress.
+- **Local IDs, not Prolific IDs.** Prolific IDs are sensitive, so each participant gets a random local ID (such as `P3f9a1c2e`) on their first visit, and every annotation, practice attempt, assignment, feedback comment and log line uses that. The only place Prolific IDs are stored is the `participants` collection, with each participant's local ID and the `STUDY_ID` and `SESSION_ID` from their latest visit. To match local IDs to Prolific IDs (for payments or bonuses), use **Export Prolific IDs** on the admin page, and keep that file apart from the annotation data.
+- **One task per person.** Each coder is locked to the first task they start, and keeps it when they come back. If someone from the doing study opens the seeing study, the site turns them away and asks them to return it. To stop them being invited in the first place, also exclude each study's participants from the other study on Prolific.
+- **Completion code.** Set `PROLIFIC_COMPLETION_CODE` in `.env` and restart. The code and the "Return to Prolific" button only appear once every assigned clip is annotated, so nobody can read it early. People who use up their practice attempts without passing get `PROLIFIC_FAILED_TRAINING_CODE` instead. Until a code is set, its button goes to google.com as a placeholder.
+- **Places.** Set each study to `200 × ratingsPerClip / videosPerCoder` places (20 with the current config). Once every clip has `ratingsPerClip` coders, anyone extra passes training and then gets no clips.
+- **Feedback.** Before the final screen, whether they finished or failed training, participants can leave optional comments. Download them with **Export participant feedback** on the admin page; they're stored one per coder and task in the `feedbacks` collection.
+- **Password accounts still work.** Anyone who opens the site without a `PROLIFIC_PID` gets the password login, so admins can log in, and so can pilot coders given accounts with `npm run users`. Non-admin accounts are locked to one task and get the completion code just like Prolific participants. Admins aren't locked to a task.
 
 ## Clips
 
@@ -149,10 +167,12 @@ python3 scripts/build_clip_folder.py \
 
 ```jsonc
 {
+  "batch": "main-v1",              // data collection round; changing it starts every coder afresh (see below)
   "auth": { "mode": "accounts" },  // "accounts" (users.json logins) or "none" (coders type an ID)
   "assignment": {
     "videosPerCoder": 50,  // clips per coder per task; null = every coder gets every clip
-    "ratingsPerClip": 5    // a clip is never assigned to more than this many coders (per task)
+    "ratingsPerClip": 5,   // a clip is never assigned to more than this many coders (per task)
+    "sameClipsWithinTask": true  // every coder in a task gets the same videosPerCoder clips (see below)
   },
   "training": {
     "maxAttempts": 3,      // practice rounds before a coder is locked out
@@ -168,9 +188,19 @@ python3 scripts/build_clip_folder.py \
 }
 ```
 
+**Batches.** Everything coders produce (annotations, clip assignments, training attempts, feedback, and in Prolific mode the task each coder is locked to) is stored under `batch`, and the site only reads the current batch. Changing `batch` and restarting starts every coder afresh: they redo training and get new clips, and the admin dashboard counts from zero. Earlier batches stay in the database. Export one from the admin page's URLs with `?batch=`, e.g. `/api/admin/export?batch=pilot-b&training=false` or `/api/admin/feedback.csv?batch=pilot-b`. Exports have a `batch` column. Accounts and the Prolific ID table are shared across batches. The first pilot's data is under `pilot-b`.
+
 **Main clip pool.** If `mainListFile` is set, the pool is the clips listed in it. Otherwise it is every video file in `mainDir`. Doing and seeing share the same pool, but assignments and rating counts are tracked separately for each task.
 
+**Attention checks.** `attentionChecks` in `config.json` lists, per task, clips with an obvious answer that every coder gets in their main-task list, each placed after `after` of the coder's own clips. With checks after 20 and 40, a coder with 50 clips sees 52, with the checks at positions 21 and 42.
+- They look like any other clip, and the page isn't told which clips are checks.
+- An answer passes when the primary activity matches. Answers are saved with `isAttentionCheck` (a column in the exports) and don't count toward clip coverage.
+- The admin dashboard shows each coder's results, e.g. "1 / 2 passed", in red when a check was missed.
+- The clips must be in `mainDir`. The server warns at startup about a missing clip or a label that isn't in the activity list.
+
 **Assignment.** The first time a coder reaches the main task, they are assigned `videosPerCoder` clips, picking the clips with the fewest coders so far. No clip goes to more than `ratingsPerClip` coders. Assignments are fixed once made: changing `videosPerCoder` later only affects new coders.
+
+With `sameClipsWithinTask: true` (for a pilot, to compare coders on the same clips), every coder in a task gets that task's same `videosPerCoder` clips, each in their own random order, and `ratingsPerClip` is ignored. The doing and seeing sets are different fixed picks from the pool. Set it to `false` for the main study; coders who already have clips keep them.
 
 A clip counts as taken as soon as it is assigned, even if the coder never finishes it.
 
@@ -232,7 +262,7 @@ If you edit the CSV by hand instead, restart the server or call `POST /api/train
 | `SESSION_SECRET` | `secret-key-temp` | **Set this to a long random string in production**; it signs login cookies |
 | `AUTH_MODE` | from `config.json` | Override `auth.mode` (`accounts` / `none`) |
 | `USERS_PATH` | `users.json` | Alternate accounts file |
-| `CREDENTIALS_PATH` | `credentials/` | Folder with `ssl_key.pem` + `ssl_cert.pem`; HTTP is used if they're missing |
+| `CREDENTIALS_PATH` | `credentials/` | Folder with `ssl_key.pem` + `ssl_cert.pem`; HTTP is used if they're missing. The server re-reads them twice a day, so renewed certificates are picked up without a restart. |
 | `CLIENT_URL` | | Only needed if the page is served from a different origin |
 | `CONFIG_PATH`, `ACTIVITIES_PATH` | `config.json`, `activities.json` | Use alternate config files |
 

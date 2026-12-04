@@ -10,7 +10,7 @@
     <header class="topbar">
         <div class="topbar-left"><strong>Annotation Admin</strong></div>
         <div class="topbar-right">
-            <a class="btn btn-small" href="gallery.html">Gallery</a>
+            <a class="btn btn-small" id="gallery-link" href="gallery.html">Gallery</a>
             <a class="btn btn-small" href="gold.html">Gold standards</a>
             <span class="muted" style="font-size: 13px;">Open in dev mode:</span>
             <a class="btn btn-small" href="activities.html?type=do&amp;dev=1" target="_blank">Doing</a>
@@ -23,15 +23,22 @@
     <main id="app">
         <div id="warnings"></div>
 
-        <h2>Coverage</h2>
+        <div style="display: flex; justify-content: space-between; align-items: end; gap: 12px; flex-wrap: wrap;">
+            <h2 style="margin: 0;">Coverage</h2>
+            <label style="margin: 0; display: flex; align-items: center; gap: 8px;">Version
+                <select id="batch" style="min-width: 260px;"><option value="">Current</option></select>
+            </label>
+        </div>
         <div id="coverage"></div>
 
         <div style="display: flex; justify-content: space-between; align-items: end; gap: 12px; flex-wrap: wrap; margin: 28px 0 12px;">
             <h2 style="margin: 0;">Coders</h2>
             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                 <input type="text" id="filter" placeholder="Filter IDs…" style="width: 200px;">
-                <a class="btn btn-small" href="/api/admin/export?training=false">Export main annotations</a>
-                <a class="btn btn-small" href="/api/admin/export?training=true">Export training annotations</a>
+                <a class="btn btn-small" data-export href="/api/admin/export?training=false">Export main annotations</a>
+                <a class="btn btn-small" data-export href="/api/admin/export?training=true">Export training annotations</a>
+                <a class="btn btn-small" data-export href="/api/admin/feedback.csv">Export participant feedback</a>
+                <a class="btn btn-small" href="/api/admin/participants.csv" title="Which local ID is which Prolific ID. Contains Prolific IDs: keep it apart from the data.">Export Prolific IDs</a>
             </div>
         </div>
         <div class="table-wrap">
@@ -39,12 +46,12 @@
                 <thead>
                     <tr>
                         <th rowspan="2">Annotator ID</th>
-                        <th colspan="3">Doing</th>
-                        <th colspan="3">Seeing</th>
+                        <th colspan="4">Doing</th>
+                        <th colspan="4">Seeing</th>
                     </tr>
                     <tr>
-                        <th>Training</th><th>Best score</th><th>Clips done</th>
-                        <th>Training</th><th>Best score</th><th>Clips done</th>
+                        <th>Training</th><th>Best score</th><th>Clips done</th><th>Attention checks</th>
+                        <th>Training</th><th>Best score</th><th>Clips done</th><th>Attention checks</th>
                     </tr>
                 </thead>
                 <tbody id="coders"></tbody>

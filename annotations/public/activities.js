@@ -1,18 +1,30 @@
 // activities.js - activity annotation flow
-// Phases: examples -> practice (graded against gold standards) -> main (assigned clips) -> done
-// URL: activities.html?type=do | ?type=see (without it the coder picks a task)
+// Phases: examples -> practice (comprehension check + clips, graded) -> main (assigned clips) -> done
+// URL: activities.html?type=do | ?type=see (without it the server assigns a task, or the coder picks one)
 
 const TASK_LABELS = { do: 'Doing', see: 'Seeing' };
+const baseOf = (taskType) => taskType;
+// Prolific links say type=do or type=see (none: the server picks)
+const typeFromURL = () => {
+    const t = new URLSearchParams(location.search).get('type');
+    return ['do', 'see'].includes(t) ? t : null;
+};
 const ID_STORAGE_KEY = 'activity_annotations_last_id';
 
 // ?dev=1 asks for dev mode (skip controls, relaxed training gates); the server only grants it to
 // admin accounts (or to everyone when there are no accounts)
 const DEV_REQUESTED = ['1', 'true'].includes(new URLSearchParams(location.search).get('dev'));
 
+// Prolific study links add these; in Prolific mode the PID is the coder ID
+const PROLIFIC = (() => {
+    const params = new URLSearchParams(location.search);
+    return { pid: params.get('PROLIFIC_PID'), studyId: params.get('STUDY_ID'), sessionId: params.get('SESSION_ID') };
+})();
+
 // Current URL with the task type changed, keeping other parameters such as dev=1
 function urlWithType(type) {
     const params = new URLSearchParams(location.search);
-    params.set('type', type);
+    params.set('type', baseOf(type));
     return `?${params}`;
 }
 
@@ -20,6 +32,8 @@ const state = {
     config: null,
     taskType: null,
     annotator: '',
+    isAdmin: false,
+    feedbackAsked: false,
     resolveScreen: null,
     pendingJump: null,
     // Dev mode records nothing on the server, so its practice attempts and main-task answers live here
@@ -52,7 +66,15 @@ function escapeHTML(value) {
 
 const pct = (x) => `${Math.round(x * 100)}%`;
 const activities = () => state.config.activities[state.taskType];
-const definitionOf = (label) => state.config.activities.definitions[state.taskType]?.[label] || '';
+// Menus show the short definition; the full one is in the definitions panel and the examples
+const definitionOf = (label) => state.config.activities.shortDefinitions[state.taskType]?.[label] || '';
+const fullDefinitionOf = (label) => state.config.activities.definitions[state.taskType]?.[label] || '';
+const trainingCfg = () => state.config.trainingByTask[state.taskType];
+// "every question" when all are required, otherwise "at least 15 of the 16 questions"
+const questionsNeeded = (t) => {
+    const n = (state.config.comprehension[state.taskType] || []).length;
+    return t >= 1 ? 'every question' : `at least ${Math.ceil(t * n - 1e-9)} of the ${n} questions`;
+};
 
 function toast(message, isError = false) {
     const el = $('#toast');
@@ -81,8 +103,8 @@ async function api(path, { method = 'GET', body, raw = false } = {}) {
 
     // Session expired: log in again, then retry the same request.
     // Logging in as someone else mid-task restarts the page so their own progress loads.
-    if (response.status === 401 && state.config?.authMode === 'accounts') {
-        const user = await showLogin('Your session has expired. Please log in again.');
+    if (response.status === 401 && ['accounts', 'prolific'].includes(state.config?.authMode)) {
+        const user = await logIn('Your session has expired. Please log in again.');
         if (state.annotator && user.username !== state.annotator) {
             location.reload();
             return new Promise(() => {});
@@ -98,7 +120,32 @@ async function api(path, { method = 'GET', body, raw = false } = {}) {
     return raw ? response : response.json();
 }
 
-// Resolves with the logged-in user ({ username, admin })
+// Resolves with the logged-in user ({ username, admin }). In Prolific mode, participants are logged
+// in by the PID in their study link; anyone without one (researchers) logs in with a password.
+async function logIn(message = '') {
+    if (state.config.authMode !== 'prolific') return showLogin(message);
+    if (!PROLIFIC.pid) return showLogin(message || 'Log in with the username and password you were given.');
+    if (state.config.prolificRequiresLogin) {
+        const user = await showLogin(message || 'Log in with the username and password you were given for this study.');
+        await fetch('/api/auth/prolific-link', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(PROLIFIC)
+        }).catch(() => {});
+        return user;
+    }
+    const res = await fetch('/api/auth/prolific', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...PROLIFIC, taskType: typeFromURL() })
+    });
+    const result = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(result.error || 'Could not start your session');
+    return result.user;
+}
+
 function showLogin(message = '') {
     const modal = $('#login-modal');
     const form = $('#login-form');
@@ -206,6 +253,30 @@ function bindVideoFallbacks(root) {
     });
 }
 
+// Clips watched to the end in this page load
+const watchedClips = new Set();
+
+// Calls onWatched once the clip in root has played to the end. Seeking past the furthest point reached is
+// undone, so the whole clip has to be played. A video that can't load doesn't block.
+function watchGate(root, filename, onWatched, { skip = false } = {}) {
+    const video = $('.video-frame video', root);
+    const finish = () => { watchedClips.add(filename); onWatched(); };
+    if (skip || watchedClips.has(filename) || !video) { finish(); return; }
+    let furthest = 0, finished = false;
+    const end = () => { if (!finished) { finished = true; finish(); } };
+    video.addEventListener('timeupdate', () => {
+        if (!video.seeking && video.currentTime <= furthest + 1.5) furthest = Math.max(furthest, video.currentTime);
+    });
+    video.addEventListener('seeking', () => {
+        if (!finished && video.currentTime > furthest + 0.5) video.currentTime = furthest;
+    });
+    // No fast-forwarding before the end
+    video.addEventListener('ratechange', () => { if (!finished && video.playbackRate > 1) video.playbackRate = 1; });
+    video.addEventListener('ended', () => { if (furthest >= (video.duration || 0) - 1.5) end(); });
+    video.addEventListener('error', end);
+    if (video.error) end();
+}
+
 const trainingVideoURL = (f) => `/training-videos/${encodeURIComponent(f)}`;
 const mainVideoURL = (f) => `/videos/${encodeURIComponent(f)}`;
 
@@ -213,32 +284,73 @@ const mainVideoURL = (f) => `/videos/${encodeURIComponent(f)}`;
 // DEFINITIONS MODAL
 // ============================================================================
 
+// What "doing" vs "seeing" means for the task, shown on the training intro and atop the definitions
+// Reminder text from activities.json: HTML-escaped, with **bold**
+const reminderHTML = (text) => escapeHTML(text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+
+// Short reminders under the activity question (activities.json "panelReminders")
+function panelRemindersHTML(taskType, isSeeing) {
+    const items = state.config.activities.panelReminders?.[taskType];
+    if (!items?.length) return `<p class="rank-rule">The list is <strong>ranked</strong>: go down it from the top and choose the <strong>first</strong> activity that matches what you ${isSeeing ? 'see' : 'see the child doing'}.</p>`;
+    return `<ul class="rank-rule" style="margin: 0 0 8px; padding-left: 18px;">${items.map(t => `<li>${reminderHTML(t)}</li>`).join('')}</ul>`;
+}
+
+// A reminder screen once the coder is halfway through the main clips (activities.json "midwayReminder")
+function midwayReminder(taskType) {
+    const r = state.config.activities.midwayReminder?.[taskType];
+    if (!r) return null;
+    return messageScreen(escapeHTML(r.title || 'Halfway there: a reminder'),
+        (r.paragraphs || []).map(p => `<p style="text-align: left;">${reminderHTML(p)}</p>`).join('') +
+        '<p><button type="button" class="info-link" data-open-definitions="activity">ⓘ See the definitions again</button></p>',
+        [['Got it, continue', 'continue', true]]);
+}
+
+function taskInstructionsHTML(taskType) {
+    const text = state.config.activities.taskInstructions?.[taskType];
+    return text ? `<p class="task-instructions">${escapeHTML(text)}</p>` : '';
+}
+
+// Pairs of activities that are easy to mix up, and how to tell them apart (activities.json "confusions")
+function confusionsHTML(taskType) {
+    const items = state.config.activities.confusions?.[taskType];
+    if (!items?.length) return '';
+    return `<h4 style="margin: 20px 0 4px;">Easily confused activities</h4>
+        <div class="definitions confusions">${items.map(([title, text]) =>
+            `<details><summary><strong>${escapeHTML(title)}</strong></summary><p>${reminderHTML(text)}</p></details>`).join('')}</div>`;
+}
+
 // section: 'activity' | 'interacting' | 'all'
 function renderDefinitions(taskType, section = 'all') {
-    const { definitions, anyoneInteracting, taskDescriptions } = state.config.activities;
-    const verb = taskType === 'see' ? 'seeing' : 'doing';
+    const { definitions, shortDefinitions, anyoneInteracting, taskDescriptions } = state.config.activities;
+    const verb = baseOf(taskType) === 'see' ? 'seeing' : 'doing';
     $$('#definitions-modal [data-tab]').forEach(tab =>
         tab.setAttribute('aria-selected', tab.dataset.tab === taskType));
     $('#definitions-title').textContent = {
         activity: `Activities the child is ${verb}`,
-        interacting: 'Is anyone interacting with the child?',
+        interacting: 'Is anyone interacting with the child wearing the camera?',
         all: 'Definitions'
     }[section];
 
     const activityHTML = `
         <p class="muted">${escapeHTML(taskDescriptions[taskType])}</p>
-        <dl class="definitions">
+        <p class="muted"><strong>Ranked list:</strong> if more than one activity fits, choose the one higher up.</p>
+        <ol class="definitions ranked">
             ${state.config.activities[taskType].map(label => `
-                <dt>${escapeHTML(label)}</dt>
-                <dd>${escapeHTML(definitions[taskType]?.[label] || '')}</dd>`).join('')}
-        </dl>`;
-    const interactingHTML = `<p>${escapeHTML(anyoneInteracting)}</p>`;
+                <li><strong>${escapeHTML(label)}</strong>: ${escapeHTML(shortDefinitions[taskType]?.[label] || '')}
+                    <details><summary>Full definition</summary><p>${escapeHTML(definitions[taskType]?.[label] || '')}</p></details></li>`).join('')}
+        </ol>${confusionsHTML(taskType)}`;
+    // Paragraphs split on blank lines; a short lead-in ending in a colon ("Yes:", "Holding:") is bolded
+    const interactingHTML = (state.config.activities.anyoneInteractingByTask?.[taskType] || anyoneInteracting).split(/\n\s*\n/)
+        .map(par => { const m = par.match(/^([^:.]{1,20}):\s(.*)$/s); return `<p>${m ? `<strong>${escapeHTML(m[1])}:</strong> ${escapeHTML(m[2])}` : escapeHTML(par)}</p>`; }).join('');
+
+    const instructionsHTML = taskInstructionsHTML(taskType);
 
     $('#definitions-body').innerHTML =
-        section === 'activity' ? activityHTML :
+        section === 'activity' ? instructionsHTML + activityHTML :
         section === 'interacting' ? interactingHTML : `
-            <h3>1. Primary activity the child is ${verb}</h3>${activityHTML}
-            <h3 style="margin-top: 24px;">2. Is anyone interacting with the child?</h3>${interactingHTML}`;
+            ${instructionsHTML}
+            <h3>1. Primary activity the child wearing the camera (whose perspective the video is from) is ${verb}</h3>${activityHTML}
+            <h3 style="margin-top: 24px;">2. Is anyone interacting with the child wearing the camera?</h3>${interactingHTML}`;
 }
 
 // Once a task is chosen only its definitions are shown; tabs are only offered before that
@@ -335,7 +447,7 @@ function createCombobox(wrapper, options, initial, onChange) {
         list.innerHTML = matches.length
             ? matches.map((o, i) => `
                 <li role="option" id="combo-opt-${i}" data-index="${i}" aria-selected="${o === selected}"
-                    class="${i === active ? 'active' : ''}">${highlight(o, query)}</li>`).join('')
+                    class="${i === active ? 'active' : ''}"><span class="rank">${options.indexOf(o) + 1}.</span> ${highlight(o, query)}</li>`).join('')
             : '<li class="combobox-empty">No matching activity</li>';
         pop.hidden = false;
         setActive(active);
@@ -464,7 +576,7 @@ function createCombobox(wrapper, options, initial, onChange) {
 // Resolves with { action: 'submit', values } | { action: 'back' } | { action: 'goto', index } |
 // { action: 'quit' } | { jump }
 function annotationScreen({ videoURL, filename, existing, isPractice, index, total, completedCount, canGoBack }) {
-    const isSeeing = state.taskType === 'see';
+    const isSeeing = baseOf(state.taskType) === 'see';
     const values = existing || {};
 
     const progressHTML = isPractice ? '' : `
@@ -500,9 +612,10 @@ function annotationScreen({ videoURL, filename, existing, isPractice, index, tot
                 <form class="panel-section" id="annotation-form" novalidate>
                     <div class="question">
                         <div class="question-title">
-                            <label for="primary-select" style="margin: 0;">1. What is the primary activity that the child wearing the camera is ${isSeeing ? 'seeing' : 'doing'}?</label>
+                            <label for="primary-select" style="margin: 0;">1. Which activity is the child wearing the camera ${isSeeing ? 'seeing' : 'doing'}?</label>
                             <button type="button" class="info-link" data-open-definitions="activity">ⓘ definitions</button>
                         </div>
+                        ${panelRemindersHTML(state.taskType, isSeeing)}
                         <div class="combobox">
                             <input type="text" id="primary-select" role="combobox" autocomplete="off" spellcheck="false"
                                    aria-autocomplete="list" aria-expanded="false" aria-controls="primary-listbox"
@@ -521,7 +634,7 @@ function annotationScreen({ videoURL, filename, existing, isPractice, index, tot
                     </div>
                     <div class="question">
                         <div class="question-title">
-                            <span>2. Is anyone interacting with the child?</span>
+                            <span>2. Is anyone interacting with the child wearing the camera?</span>
                             <button type="button" class="info-link" data-open-definitions="interacting">ⓘ definition</button>
                         </div>
                         <div class="radio-row">
@@ -530,7 +643,15 @@ function annotationScreen({ videoURL, filename, existing, isPractice, index, tot
                             `).join('')}
                         </div>
                     </div>
+                    ${isPractice ? '' : `<div class="question">
+                        <div class="question-title">
+                            <label for="note-input" style="margin: 0;">3. Notes about this clip (optional)</label>
+                        </div>
+                        <textarea id="note-input" rows="2" maxlength="2000" placeholder="Anything unclear or worth flagging about this clip"
+                                  style="width: 100%; box-sizing: border-box; font: inherit;">${escapeHTML(values.note || '')}</textarea>
+                    </div>`}
                     <p class="error" id="form-error" hidden></p>
+                    <p class="muted" id="watch-hint" style="font-size: 13px; text-align: right; margin: 0;">Watch the whole clip to continue</p>
                     <div class="actions spread">
                         <button type="button" class="btn" id="back-btn" ${canGoBack ? '' : 'disabled'}>← Back</button>
                         <button type="submit" class="btn btn-primary" id="submit-btn">${isPractice && index + 1 === total ? 'Submit answers' : 'Save &amp; next →'}</button>
@@ -552,13 +673,19 @@ function annotationScreen({ videoURL, filename, existing, isPractice, index, tot
         const select = createCombobox($('.combobox', root), activities(), values.primaryActivity || '', syncPrimary);
         syncPrimary(select.value);
 
+        const submitBtn = $('#submit-btn', root);
+        submitBtn.disabled = true;
+        watchGate(root, filename, () => { submitBtn.disabled = false; $('#watch-hint', root).hidden = true; },
+            { skip: !!existing || state.config.testMode });
+
         $('#annotation-form', root).addEventListener('submit', (e) => {
             e.preventDefault();
+            if (submitBtn.disabled) return;
             const interacting = $('input[name=interacting]:checked', root);
             const problems = [];
             if (!select.value) problems.push('choose a primary activity');
             if (select.value === 'other' && !otherInput.value.trim()) problems.push('describe the "other" activity');
-            if (!interacting) problems.push('answer whether anyone is interacting with the child');
+            if (!interacting) problems.push('answer whether anyone is interacting with the child wearing the camera');
             if (problems.length) {
                 formError.textContent = 'Please ' + problems.join(', ') + '.';
                 formError.hidden = false;
@@ -569,7 +696,8 @@ function annotationScreen({ videoURL, filename, existing, isPractice, index, tot
                 values: {
                     primaryActivity: select.value,
                     primaryActivityOther: select.value === 'other' ? otherInput.value.trim() : '',
-                    anyoneInteracting: interacting.value
+                    anyoneInteracting: interacting.value,
+                    ...(isPractice ? {} : { note: $('#note-input', root).value.trim() })
                 }
             });
         });
@@ -606,18 +734,20 @@ function annotationScreen({ videoURL, filename, existing, isPractice, index, tot
 async function examplesPhase() {
     setStep('Training · Examples');
     const { videos } = await api(`/training/examples?taskType=${state.taskType}`);
-    const { training } = state.config;
+    const training = trainingCfg();
+    const nQuestions = (state.config.comprehension[state.taskType] || []).length;
 
     let r = await showScreen(`
         <div class="card">
             <h2>Training</h2>
+            ${taskInstructionsHTML(state.taskType)}
             <p>Before annotating, you'll go through a short training:</p>
             <ol>
                 <li><strong>Examples:</strong> ${videos.length} clips shown with the correct annotations and the reasoning behind them.</li>
-                <li><strong>Practice:</strong> you annotate ${training.videosPerAttempt} clips yourself. You need at least ${pct(training.passThreshold)} correct to pass (a clip is correct when both answers match).</li>
+                <li><strong>Practice test:</strong> ${nQuestions ? `${nQuestions} multiple-choice questions about telling similar activities apart and about interaction, then ` : ''}${training.videosPerAttempt} clips you annotate yourself. To pass you need at least ${pct(training.passThreshold)} of the clips correct${nQuestions ? ` and ${questionsNeeded(training.comprehensionPassThreshold)} correct` : ''}.</li>
                 <li><strong>Feedback:</strong> after each practice round you'll see the correct answers. If you don't pass, you get a new set of clips (up to ${training.maxAttempts} attempts).</li>
             </ol>
-            <p class="muted">You can open the activity definitions at any time with the <strong>ⓘ Definitions</strong> button at the top of the page.</p>
+            <p class="muted">The activities are a <strong>ranked list</strong>: when more than one fits, choose the one higher up. You can open the definitions at any time with the <strong>ⓘ Definitions</strong> button at the top of the page.</p>
             <div class="actions"><button type="button" class="btn btn-primary" data-done="start">Start examples</button></div>
         </div>`);
     if (r?.jump) return r.jump;
@@ -641,22 +771,22 @@ async function examplesPhase() {
                 <div class="panel">
                     <div class="panel-section">
                         <strong>Example ${i + 1} of ${videos.length}</strong>
-                        <p class="muted" style="margin: 4px 0 0;">Watch the clip, then reveal both reasonings to continue.</p>
+                        <p class="muted" style="margin: 4px 0 0;">Watch the whole clip, then reveal the reasoning to continue.</p>
                     </div>
                     <div class="panel-section">
                         <div class="answer-row">
-                            <div class="answer-label">Primary activity the child is ${state.taskType === 'see' ? 'seeing' : 'doing'}</div>
+                            <div class="answer-label">Primary activity the child is ${baseOf(state.taskType) === 'see' ? 'seeing' : 'doing'}</div>
                             <div class="answer-value">${escapeHTML(v.primaryActivity)}</div>
-                            <p class="muted" style="font-size: 13px;">${escapeHTML(definitionOf(v.primaryActivity))}</p>
+                            <p class="muted" style="font-size: 13px;">${escapeHTML(fullDefinitionOf(v.primaryActivity))}</p>
                             ${reasoningBlock('reason-primary', v.primaryActivityReasoning)}
                         </div>
-                        <div class="answer-row">
+                        ${v.anyoneInteracting ? `<div class="answer-row">
                             <div class="answer-label">Is anyone interacting with the child?</div>
                             <div class="answer-value">${escapeHTML(v.anyoneInteracting)}</div>
                             ${reasoningBlock('reason-interacting', v.interactingReasoning)}
-                        </div>
+                        </div>` : ''}
                     </div>
-                    <p class="muted" id="reveal-hint" style="font-size: 13px; text-align: right; margin: 0;">Reveal both reasonings to continue</p>
+                    <p class="muted" id="reveal-hint" style="font-size: 13px; text-align: right; margin: 0;"></p>
                     <div class="actions spread" style="margin-top: 8px;">
                         <button type="button" class="btn" data-done="back" ${i === 0 ? 'disabled' : ''}>← Back</button>
                         <button type="button" class="btn btn-primary" id="next-btn" disabled>${isLast ? 'Continue to practice →' : 'Next example →'}</button>
@@ -664,10 +794,15 @@ async function examplesPhase() {
                 </div>
             </div>`, (root, done) => {
             const next = $('#next-btn', root);
+            let watched = false;
             const update = () => {
-                next.disabled = $$('.reasoning[hidden]', root).length > 0;
+                const hidden = $$('.reasoning[hidden]', root).length > 0;
+                next.disabled = hidden || !watched;
+                $('#reveal-hint', root).textContent = !watched && hidden ? 'Watch the whole clip and reveal the reasoning to continue'
+                    : !watched ? 'Watch the whole clip to continue' : 'Reveal the reasoning to continue';
                 $('#reveal-hint', root).hidden = !next.disabled;
             };
+            watchGate(root, v.videoFilename, () => { watched = true; update(); }, { skip: state.config.testMode });
             $$('[data-reveal]', root).forEach(btn => btn.addEventListener('click', () => {
                 $('#' + btn.dataset.reveal, root).hidden = false;
                 btn.hidden = true;
@@ -683,8 +818,43 @@ async function examplesPhase() {
     return 'practice';
 }
 
+// Multiple-choice questions on the confusable activities. Resolves with { answers } or { jump }.
+async function comprehensionScreen(questions, attemptNumber) {
+    const answers = {};
+    setStep(`Practice ${attemptNumber}/${trainingCfg().maxAttempts} · Questions`);
+    const r = await showScreen(`
+        <div class="card">
+            <h2>Comprehension check</h2>
+            <p>Answer each question as you would annotate a clip showing what it describes. For activities, the list is ranked:
+               when more than one fits, the one higher up wins. For interaction, judge only what you could see (the clips have no sound).
+               You can open the <strong>ⓘ Definitions</strong> at any time. To pass you need ${questionsNeeded(trainingCfg().comprehensionPassThreshold)} correct.</p>
+            <form id="comprehension-form" novalidate>
+                ${questions.map((q, qi) => `
+                    <fieldset class="question mcq">
+                        <legend><strong>${qi + 1}.</strong> ${escapeHTML(q.question)}</legend>
+                        ${q.options.map((o, oi) => `
+                            <label class="mcq-option"><input type="radio" name="${q.id}" value="${oi}"> ${escapeHTML(o)}</label>`).join('')}
+                    </fieldset>`).join('')}
+                <p class="error" id="comprehension-error" hidden>Please answer every question.</p>
+                <div class="actions"><button type="submit" class="btn btn-primary">Continue to the clips →</button></div>
+            </form>
+        </div>`, (root, done) => {
+        $('#comprehension-form', root).addEventListener('submit', (e) => {
+            e.preventDefault();
+            for (const q of questions) {
+                const picked = $(`input[name="${q.id}"]:checked`, root);
+                if (!picked) { $('#comprehension-error', root).hidden = false; return; }
+                answers[q.id] = parseInt(picked.value, 10);
+            }
+            done('next');
+        });
+    });
+    return r?.jump ? r : { answers };
+}
+
 async function practicePhase() {
-    const { devMode, training } = state.config;
+    const { devMode } = state.config;
+    const training = trainingCfg();
     setStep('Training · Practice');
     const status = await api(`/training/status?taskType=${state.taskType}`);
 
@@ -695,8 +865,9 @@ async function practicePhase() {
     let r = await showScreen(`
         <div class="card center">
             <h2>Practice attempt ${attemptNumber} of ${training.maxAttempts}</h2>
-            <p>Annotate the next ${training.videosPerAttempt} clips on your own. You need at least
-               ${pct(training.passThreshold)} correct to pass. You'll see the correct answers afterwards.</p>
+            <p>${(state.config.comprehension[state.taskType] || []).length ? 'First answer a few multiple-choice questions, then annotate' : 'Annotate'}
+               the next ${training.videosPerAttempt} clips on your own. You need at least ${pct(training.passThreshold)} of the clips correct${(state.config.comprehension[state.taskType] || []).length ? ` and ${questionsNeeded(training.comprehensionPassThreshold)} correct` : ''}
+               to pass. You'll see the correct answers afterwards.</p>
             ${devMode ? `<p class="muted">${DEV_SANDBOX_NOTE} Practice attempts are graded but not recorded.</p>` : ''}
             <div class="actions">
                 <button type="button" class="btn" data-done="examples">Review examples</button>
@@ -705,6 +876,14 @@ async function practicePhase() {
         </div>`);
     if (r?.jump) return r.jump;
     if (r === 'examples') return 'examples';
+
+    const questions = state.config.comprehension[state.taskType] || [];
+    let comprehension;
+    if (questions.length) {
+        const c = await comprehensionScreen(questions, attemptNumber);
+        if (c.jump) return c.jump;
+        comprehension = c.answers;
+    }
 
     const { videos } = await api(`/training/practice-set?taskType=${state.taskType}&attempt=${attemptNumber}`);
     const responses = [];
@@ -733,7 +912,8 @@ async function practicePhase() {
             body: {
                 taskType: state.taskType,
                 attemptNumber,
-                responses: videos.map((v, i) => ({ videoFilename: v.videoFilename, ...responses[i] }))
+                responses: videos.map((v, i) => ({ videoFilename: v.videoFilename, ...responses[i] })),
+                comprehension
             }
         });
     } catch (error) {
@@ -745,7 +925,8 @@ async function practicePhase() {
 }
 
 async function practiceFeedback(result) {
-    const { devMode, training } = state.config;
+    const { devMode } = state.config;
+    const training = trainingCfg();
     const remaining = result.status.attemptsRemaining;
     setStep(`Practice ${result.attemptNumber}/${training.maxAttempts} · Results`);
 
@@ -764,14 +945,28 @@ async function practiceFeedback(result) {
                         <thead><tr><th>Question</th><th>Your answer</th><th>Correct answer</th></tr></thead>
                         <tbody>
                             <tr><td>Primary activity</td>${cell(res.primaryCorrect, yours)}<td>${escapeHTML(res.correctAnswer.primaryActivity)}</td></tr>
-                            <tr><td>Anyone interacting</td>${cell(res.interactingCorrect, res.response.anyoneInteracting)}<td>${escapeHTML(res.correctAnswer.anyoneInteracting)}</td></tr>
+                            ${res.correctAnswer.anyoneInteracting ? `<tr><td>Anyone interacting</td>${cell(res.interactingCorrect, res.response.anyoneInteracting)}<td>${escapeHTML(res.correctAnswer.anyoneInteracting)}</td></tr>` : ''}
                         </tbody>
                     </table>
-                    ${!res.primaryCorrect ? `<p class="muted" style="font-size: 13px; margin-top: 8px;"><strong>${escapeHTML(res.correctAnswer.primaryActivity)}:</strong> ${escapeHTML(definitionOf(res.correctAnswer.primaryActivity))}</p>` : ''}
+                    ${!res.primaryCorrect ? `<p class="muted" style="font-size: 13px; margin-top: 8px;"><strong>${escapeHTML(res.correctAnswer.primaryActivity)}:</strong> ${escapeHTML(fullDefinitionOf(res.correctAnswer.primaryActivity))}</p>` : ''}
                     ${reasons.map(t => `<div class="reasoning">${escapeHTML(t)}</div>`).join('')}
                 </div>
             </div>`;
     }).join('');
+
+    const c = result.comprehension;
+    const comprehensionHTML = c ? `
+        <div class="card">
+            <h2>Comprehension check: ${c.nCorrect} / ${c.nTotal}</h2>
+            <p class="muted">${pct(c.score)} correct; ${questionsNeeded(training.comprehensionPassThreshold)} needed.</p>
+            ${c.results.map((q, i) => `
+                <div class="feedback-item ${q.correct ? '' : 'wrong'}" style="display: block;">
+                    <p><strong>${q.correct ? '✅' : '❌'} ${i + 1}.</strong> ${escapeHTML(q.question)}</p>
+                    <p>Your answer: <strong>${escapeHTML(q.options[q.chosen])}</strong>${q.correct ? '' : ` · Correct answer: <strong>${escapeHTML(q.options[q.answer])}</strong>`}</p>
+                    <div class="reasoning">${escapeHTML(q.explanation)}</div>
+                </div>`).join('')}
+        </div>` : '';
+    const needs = `at least ${pct(training.passThreshold)} of the clips${c ? ` and ${questionsNeeded(training.comprehensionPassThreshold)}` : ''} correct`;
 
     let message;
     let buttons;
@@ -779,7 +974,7 @@ async function practiceFeedback(result) {
         message = '<p>You passed the training. Review the answers below, then continue to the main task.</p>';
         buttons = [['Begin main task →', 'main', true]];
     } else if (remaining > 0) {
-        message = `<p>You need at least ${pct(training.passThreshold)} to pass. Review the correct answers below;
+        message = `<p>You need ${needs} to pass. Review the correct answers below;
                    you have ${remaining} attempt${remaining === 1 ? '' : 's'} left with a new set of clips.</p>`;
         buttons = [['Review examples', 'examples'], ['Try again with new clips →', 'practice', true]];
     } else {
@@ -791,9 +986,10 @@ async function practiceFeedback(result) {
         <div class="card score-card ${result.passed ? 'passed' : 'failed'}">
             <h2>${result.passed ? 'Training passed' : 'Training not passed'}</h2>
             <div class="score">${result.nCorrect} / ${result.nTotal}</div>
-            <p class="muted">${pct(result.score)} correct · attempt ${result.attemptNumber} of ${training.maxAttempts}${result.devMode ? ' · dev mode, not recorded' : ''}</p>
+            <p class="muted">Clips: ${pct(result.score)} correct${c ? ` · Questions: ${c.nCorrect} / ${c.nTotal}` : ''} · attempt ${result.attemptNumber} of ${training.maxAttempts}${result.devMode ? ' · dev mode, not recorded' : ''}</p>
             ${message}
         </div>
+        ${comprehensionHTML}
         <div class="feedback-list">${items}</div>
         <div class="actions" style="margin: 24px 0;">
             ${buttons.map(([label, value, primary]) =>
@@ -804,11 +1000,17 @@ async function practiceFeedback(result) {
 
 async function blockedPhase() {
     setStep('Training');
-    const { maxAttempts } = state.config.training;
+    const { maxAttempts } = trainingCfg();
     const buttons = state.config.devMode ? [['Continue anyway (dev) →', 'main', true]] : [];
+    if (!state.config.devMode) {
+        const f = await feedbackScreen('failedTraining');
+        if (f?.jump) return f.jump;
+    }
     const r = await messageScreen('Training not completed',
         `<p>You have used all ${maxAttempts} practice attempts for this task without passing.</p>
-         <p>Please contact the researcher.</p>`, buttons);
+         ${isProlificParticipant()
+            ? await prolificReturnHTML('<p>Please message the researcher on Prolific.</p>')
+            : '<p>Please contact the researcher.</p>'}`, buttons);
     return r?.jump || (r === 'main' ? 'main' : null);
 }
 
@@ -835,7 +1037,10 @@ async function mainPhase() {
 
     const firstIncomplete = () => videos.findIndex(v => !annotations[v]);
     let index = firstIncomplete();
-    if (index === -1) return 'done';
+    // Admins can reopen a finished set from the done screen to revise their answers
+    if (index === -1 && !state.reviewing) return 'done';
+    if (index === -1) { index = 0; toast('Reviewing your answers: change any clip and save it again'); }
+    state.reviewing = false;
 
     while (true) {
         const filename = videos[index];
@@ -862,6 +1067,7 @@ async function mainPhase() {
         if (r.action === 'back') { index--; continue; }
         if (r.action === 'goto') { index = r.index; continue; }
 
+        const before = Object.keys(annotations).length;
         try {
             await api('/annotations', {
                 method: 'POST',
@@ -872,6 +1078,13 @@ async function mainPhase() {
         } catch (error) {
             toast('Failed to save: ' + error.message, true);
             continue;
+        }
+
+        // Halfway through: the reminder screen, once (only when this save crosses the halfway mark)
+        const half = Math.ceil(videos.length / 2);
+        if (videos.length >= 4 && before < half && Object.keys(annotations).length >= half) {
+            const m = await midwayReminder(state.taskType);
+            if (m?.jump) return m.jump;
         }
 
         if (index + 1 < videos.length) {
@@ -894,18 +1107,63 @@ async function donePhase() {
     const completed = Object.keys(annotations).length;
     const allDone = completed === videos.length;
 
-    const buttons = [['Export my annotations (CSV)', 'export']];
+    const prolific = isProlificParticipant() && !data.devMode;
+    // Prolific participants don't need a copy of their answers
+    const buttons = prolific ? [] : [['Export my annotations (CSV)', 'export']];
     if (!allDone) buttons.push(['Return to clips', 'main', true]);
+    if (allDone && state.isAdmin) buttons.push(['Review and revise my clips', 'review', true]);
+    if (allDone && !state.isAdmin) {
+        const f = await feedbackScreen('completed');
+        if (f?.jump) return f.jump;
+    }
+    const doneHTML = prolific
+        ? await prolificReturnHTML('<p>Thank you! Please message the researcher on Prolific so you can be paid.</p>')
+        : '<p>Thank you! You can close this page.</p>';
 
     while (true) {
         const r = await messageScreen(allDone ? '🎉 All clips annotated' : 'Progress saved',
             `<p style="font-size: 18px;">You have annotated <strong>${completed}</strong> of <strong>${videos.length}</strong> clips.</p>
-             ${allDone ? '<p>Thank you! You can close this page.</p>'
-                       : '<p>You can come back later and continue with the same ID.</p>'}`, buttons);
+             ${allDone ? doneHTML
+                       : `<p>You can come back later and continue${prolific ? ' from the same Prolific link' : ' with the same ID'}.</p>`}`, buttons);
         if (r?.jump) return r.jump;
         if (r === 'main') return 'main';
+        if (r === 'review') { state.reviewing = true; return 'main'; }
         if (r === 'export') await exportAnnotations();
     }
+}
+
+// Optional comments before the participant leaves, asked once per visit. Resolves with a dev-mode
+// jump if one was clicked.
+async function feedbackScreen(outcome) {
+    if (state.feedbackAsked) return null;
+    state.feedbackAsked = true;
+    const r = await showScreen(`
+        <form class="card" id="feedback-form" style="max-width: 640px;">
+            <h2>Any feedback?</h2>
+            <p class="muted">Optional: tell us about anything that was confusing, any technical problems, or anything else about the study.</p>
+            <textarea id="feedback-text" rows="6" maxlength="5000" style="width: 100%; box-sizing: border-box; font: inherit;"></textarea>
+            <div class="actions">
+                <button type="button" class="btn" id="feedback-skip">Skip</button>
+                <button type="submit" class="btn btn-primary">Submit feedback</button>
+            </div>
+        </form>`, (root, done) => {
+        $('#feedback-text', root).focus();
+        $('#feedback-skip', root).addEventListener('click', () => done(''));
+        $('#feedback-form', root).addEventListener('submit', (e) => {
+            e.preventDefault();
+            done($('#feedback-text', root).value.trim());
+        });
+    });
+    if (r?.jump) return r;
+    if (r) {
+        try {
+            await api('/feedback', { method: 'POST', body: { taskType: state.taskType, outcome, text: r } });
+            toast('Thank you for your feedback');
+        } catch (error) {
+            toast('Your feedback could not be saved: ' + error.message, true);
+        }
+    }
+    return null;
 }
 
 const PHASES = {
@@ -915,6 +1173,22 @@ const PHASES = {
     blocked: blockedPhase,
     done: donePhase
 };
+
+// Everyone but admins in Prolific mode, including coders given a password account
+const isProlificParticipant = () => state.config.authMode === 'prolific' && !state.isAdmin;
+
+// The link back to Prolific with the completion code, which the server gives out only once the
+// participant is done; `fallback` when it has none for them
+async function prolificReturnHTML(fallback) {
+    try {
+        const { url, code } = await api(`/prolific/completion?taskType=${state.taskType}`);
+        return `<p>Click below to return to Prolific and finish the study.</p>
+            <p><a class="btn btn-primary" href="${escapeHTML(url)}">Return to Prolific →</a></p>
+            ${code ? `<p class="muted" style="font-size: 13px;">If the button doesn't work, enter this code on Prolific: <strong>${escapeHTML(code)}</strong></p>` : ''}`;
+    } catch (error) {
+        return fallback;
+    }
+}
 
 async function exportAnnotations() {
     try {
@@ -982,6 +1256,17 @@ async function askAnnotatorId() {
 async function consent() {
     const r = await messageScreen('Consent agreement', `
         <div style="text-align: left;">
+            <p><strong>Consent Statement</strong></p>
+            <p>By answering the following questions, you are participating in a study being performed by cognitive
+            scientists in the Stanford Department of Psychology. If you have questions about this research, please
+            contact Michael C. Frank at <a href="mailto:mcfrank@stanford.edu">mcfrank@stanford.edu</a>. If you are not
+            satisfied with how this study is being conducted, or if you have any concerns, complaints, or general
+            questions about the research or your rights as a participant, please contact the Stanford Institutional
+            Review Board (IRB) to speak to someone independent of the research team at
+            <a href="mailto:irbnonmed@stanford.edu">irbnonmed@stanford.edu</a>. Your participation in this research is
+            voluntary. You may decline to answer any or all of the following questions. You may decline further
+            participation, at any time, without adverse consequences. Your confidentiality is assured; the researchers
+            who have requested your participation will not receive any personal information about you.</p>
             <p><strong>By participating in this task, you agree that you will:</strong></p>
             <ul>
                 <li>NOT attempt to reidentify individuals who appear in the stimuli</li>
@@ -991,6 +1276,18 @@ async function consent() {
             <p>By clicking "I agree" below, you confirm that you understand and agree to these terms.</p>
         </div>`, [['I do not agree', 'no'], ['I agree', 'yes', true]]);
     return r === 'yes';
+}
+
+// True when the coder has passed practice and saved an answer for every clip in their main set
+async function finishedMain() {
+    try {
+        const status = await api(`/training/status?taskType=${state.taskType}`);
+        if (!status.passed) return false;
+        const { videos, annotations } = await api(assignmentURL());
+        return videos.length > 0 && videos.every(v => annotations[v]);
+    } catch (error) {
+        return false;
+    }
 }
 
 async function startingPhase() {
@@ -1006,11 +1303,17 @@ async function startingPhase() {
 async function main() {
     state.config = await api('/config');
     setupChrome();
-    // With accounts, the username is the coder ID; otherwise the coder types an ID
-    if (state.config.authMode === 'accounts') {
+    // With logins, the username (or a Prolific participant's local ID) is the coder ID; otherwise the
+    // coder types an ID.
+    // A Prolific link always logs in its own PID, in case someone else used this browser before
+    // (the session only knows the participant's local ID, so it can't be compared with the link).
+    if (['accounts', 'prolific'].includes(state.config.authMode)) {
         const { user } = await api('/auth/me');
-        state.annotator = (user || await showLogin()).username;
-        $('#logout-btn').hidden = false;
+        const current = user && !PROLIFIC.pid ? user : null;
+        const loggedIn = current || await logIn();
+        state.annotator = loggedIn.username;
+        state.isAdmin = !!loggedIn.admin;
+        $('#logout-btn').hidden = !!PROLIFIC.pid;
     }
 
     // Dev mode can depend on who is logged in, so ask the server now
@@ -1020,7 +1323,15 @@ async function main() {
     if (DEV_REQUESTED && !me.devMode) toast('Dev mode is only available to admin accounts', true);
 
     const typeParam = new URLSearchParams(location.search).get('type');
-    state.taskType = ['do', 'see'].includes(typeParam) ? typeParam : await chooseTask();
+    // Prolific coders whose link names no task are given one; everyone else picks
+    if (['do', 'see'].includes(typeParam)) {
+        state.taskType = typeParam;
+    } else if (state.config.assignTask && !state.isAdmin) {
+        state.taskType = (await api('/task', { method: 'POST' })).taskType;
+        history.replaceState(null, '', urlWithType(state.taskType));
+    } else {
+        state.taskType = await chooseTask();
+    }
     showTaskBadges();
 
     if (!state.annotator) {
@@ -1030,8 +1341,20 @@ async function main() {
     await api('/login', { method: 'POST' });
     showTaskBadges();
 
+    // Admins who have already annotated every main clip go straight back to their clips to review them
+    // (no consent, practice or feedback screens)
+    if (state.isAdmin && !state.config.devMode && await finishedMain()) {
+        state.reviewing = true;
+        state.feedbackAsked = true;
+        $('#dev-nav').hidden = true;
+        let phase = 'main';
+        while (phase) phase = await PHASES[phase]();
+        return;
+    }
+
     if (!(await consent())) {
-        await messageScreen('Thank you', '<p>You must agree to the terms to take part. You can close this page.</p>', []);
+        await messageScreen('Thank you', `<p>You must agree to the terms to take part. ${isProlificParticipant()
+            ? 'Please return this study on Prolific.' : 'You can close this page.'}</p>`, []);
         return;
     }
 

@@ -4,7 +4,7 @@
     "description": "Activity annotation website (doing/seeing) for headcam videos",
     "main": "server.js",
     "scripts": {
-        "start": "node server.js",
+        "start": "scripts/start.sh",
         "dev": "node server.js --dev",
         "test-site": "node server.js --test --dev",
         "test-site:prod-flow": "node server.js --test",

@@ -17,6 +17,7 @@ const OLD_LABELS = {
   'standing': ['looking around'],
   'lying down': ['looking around'],
   'being held': ['being moved around'],
+  'transition': ['moving around'],
   'moving around': ['walking', 'crawling', 'being moved around'],
   'music time': ['playing with instrument', 'dancing'],
   'gardening': ['playing with nature'],

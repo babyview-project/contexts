@@ -12,13 +12,16 @@ const crypto = require('crypto');
 
 const config = require('./lib/config');
 const { createMemoryStore, createMongoStore } = require('./lib/store');
-const { loadGoldStandards, practiceSet, grade, readCSV, readCSVWithHeader, writeCSVWithBackup } = require('./lib/gold');
+const { loadGoldStandards, practiceSet, grade, gradeComprehension, readCSV, readCSVWithHeader, writeCSVWithBackup } = require('./lib/gold');
 const { authenticate, createLoginLimiter, readUsers } = require('./lib/users');
 const { asCurrent, labelMap } = require('./lib/labels');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const TASK_TYPES = ['do', 'see'];
+// The tasks: do and see
+const TASK_TYPES = config.taskTypes;
+const MAIN_TASK_TYPES = ['do', 'see'];
+const CODER_TASK_TYPES = MAIN_TASK_TYPES;
 
 let store;
 let goldStandards;
@@ -33,14 +36,42 @@ let sessionMiddleware;
 app.use((req, res, next) => sessionMiddleware(req, res, next));
 
 let server;
+let usingHttps = false;
+const credentials = process.env.CREDENTIALS_PATH || 'credentials/';
+const readCertificate = () => ({
+  key: fs.readFileSync(`${credentials}ssl_key.pem`),
+  cert: fs.readFileSync(`${credentials}ssl_cert.pem`)
+});
 try {
-  const credentials = process.env.CREDENTIALS_PATH || 'credentials/';
-  const options = {
-    key: fs.readFileSync(`${credentials}ssl_key.pem`),
-    cert: fs.readFileSync(`${credentials}ssl_cert.pem`)
-  };
-  server = require('https').createServer(options, app);
-  console.log('✓ Using HTTPS');
+  const httpsServer = require('https').createServer(readCertificate(), app);
+  // Plain-HTTP requests to the same port (old http:// links) are redirected to HTTPS. The host to
+  // redirect to is HTTPS_HOST, since the certificate is for the domain, not the IP address.
+  const redirectServer = require('http').createServer((req, res) => {
+    const host = process.env.HTTPS_HOST || (req.headers.host || '').replace(/:\d+$/, '');
+    res.writeHead(301, { Location: `https://${host}:${PORT}${req.url}` });
+    res.end();
+  });
+  server = require('net').createServer(socket => {
+    socket.once('data', first => {
+      socket.pause();
+      socket.unshift(first);
+      // A TLS connection starts with a handshake record (byte 22)
+      (first[0] === 22 ? httpsServer : redirectServer).emit('connection', socket);
+      process.nextTick(() => socket.resume());
+    });
+    socket.on('error', () => {});
+  });
+  usingHttps = true;
+  console.log(`✓ Using HTTPS (http:// requests redirect to https://${process.env.HTTPS_HOST || '<same host>'}:${PORT})`);
+  // The certificate files can be renewed in place (e.g. symlinks to Let's Encrypt), so re-read them
+  // twice a day; a failed read keeps the current certificate
+  setInterval(() => {
+    try {
+      httpsServer.setSecureContext(readCertificate());
+    } catch (err) {
+      console.warn('⚠ Could not reload SSL certificate:', err.message);
+    }
+  }, 12 * 60 * 60 * 1000).unref();
 } catch (err) {
   console.log('✗ Cannot find SSL certificates; falling back to HTTP');
   server = require('http').createServer(app);
@@ -50,21 +81,22 @@ try {
 // HELPERS
 // ============================================================================
 
-const asyncRoute = (fn) => (req, res) =>
-  fn(req, res).catch(error => {
+const asyncRoute = (fn) => (req, res, next) =>
+  fn(req, res, next).catch(error => {
     console.error(`${req.method} ${req.path} error:`, error);
     res.status(500).json({ error: error.message });
   });
 
-const usingAccounts = config.authMode === 'accounts';
+// Accounts and Prolific both keep the coder in a login session (Prolific admins use accounts)
+const usingLogins = config.authMode !== 'none';
 
 const requireAuth = (req, res, next) => {
-  if (!usingAccounts || req.session.user) return next();
+  if (!usingLogins || req.session.user) return next();
   return res.status(401).json({ error: 'Login required' });
 };
 
 const requireAdmin = (req, res, next) => {
-  if (!usingAccounts) return next();
+  if (!usingLogins) return next();
   if (!req.session.user) return res.status(401).json({ error: 'Login required' });
   if (!req.session.user.admin) return res.status(403).json({ error: 'Admin access required' });
   next();
@@ -76,13 +108,19 @@ const requireAdmin = (req, res, next) => {
 const isDev = (req) => {
   if (config.devMode) return true;
   if (req.get('X-Dev-Mode') !== '1') return false;
-  return usingAccounts ? !!req.session.user?.admin : true;
+  return usingLogins ? !!req.session.user?.admin : true;
 };
 
-// With accounts the coder ID is the logged-in username; otherwise the client sends the typed ID
+// With logins the coder ID is the username (the Prolific ID in Prolific mode); otherwise the client
+// sends the typed ID
 const requireAnnotator = (req, res, next) => {
-  if (usingAccounts) {
+  if (usingLogins) {
     if (!req.session.user) return res.status(401).json({ error: 'Login required' });
+    // A session from an earlier batch drops that batch's task lock; the lock for this one is looked up again
+    if (req.session.user.batch !== config.batch) {
+      delete req.session.user.lockedTaskType;
+      req.session.user.batch = config.batch;
+    }
     req.annotatorName = req.session.user.username;
     return next();
   }
@@ -100,14 +138,23 @@ const requireAnnotator = (req, res, next) => {
 
 const getTaskType = (req) => {
   const taskType = req.query.taskType || req.body?.taskType;
-  return TASK_TYPES.includes(taskType) ? taskType : null;
+  return CODER_TASK_TYPES.includes(taskType) ? taskType : null;
 };
 
-const requireTaskType = (req, res, next) => {
+const taskTypeLocked = (lockedTaskType) =>
+  `You are taking part in the ${config.baseTask(lockedTaskType) === 'see' ? 'seeing' : 'doing'} version of this study only`;
+
+const requireTaskType = asyncRoute(async (req, res, next) => {
   req.taskType = getTaskType(req);
-  if (!req.taskType) return res.status(400).json({ error: "taskType must be 'do' or 'see'" });
+  if (!req.taskType) return res.status(400).json({ error: `taskType must be one of: ${CODER_TASK_TYPES.join(', ')}` });
+  // Prolific mode: each coder (admins aside) does one task only, the first one they start
+  const user = req.session.user;
+  if (config.assignTask && user && !user.admin) {
+    user.lockedTaskType ||= await store.claimTaskType(user.username, req.taskType);
+    if (req.taskType !== user.lockedTaskType) return res.status(403).json({ error: taskTypeLocked(user.lockedTaskType) });
+  }
   next();
-};
+});
 
 const VIDEO_EXTENSIONS = ['.mp4', '.webm', '.ogg', '.mov'];
 
@@ -144,6 +191,13 @@ function shuffle(items) {
   return a;
 }
 
+// assignment.sameClipsWithinTask: the clips every coder in a task gets. A fixed pick from the pool
+// (by hash, so it stays the same across restarts), different for each task.
+function taskClips(pool, taskType, n) {
+  const key = (v) => crypto.createHash('sha1').update(`${taskType}|${v}`).digest('hex');
+  return pool.map(v => [key(v), v]).sort((a, b) => a[0].localeCompare(b[0])).slice(0, n).map(([, v]) => v);
+}
+
 // Serializes assignment creation so two coders starting together can't overfill a clip
 let assignmentLock = Promise.resolve();
 function withAssignmentLock(fn) {
@@ -160,11 +214,14 @@ async function getOrCreateAssignment(annotatorName, taskType) {
     if (existing) return existing;
 
     const pool = await getMainVideoPool();
-    const { videosPerCoder, ratingsPerClip } = config.assignment;
+    const { videosPerCoder, ratingsPerClip, sameClipsWithinTask } = config.assignment;
     let videos;
 
     if (!videosPerCoder) {
       videos = shuffle(pool);
+    } else if (sameClipsWithinTask) {
+      // Every coder in a task gets that task's same clips (each in their own order); ratingsPerClip is ignored
+      videos = shuffle(taskClips(pool, taskType, videosPerCoder));
     } else {
       const counts = new Map(pool.map(v => [v, 0]));
       for (const a of await store.listAssignments(taskType)) {
@@ -191,14 +248,29 @@ async function getOrCreateAssignment(annotatorName, taskType) {
 const previewSeed = (req) => String(req.query.previewSeed || req.body?.previewSeed || '').slice(0, 32);
 
 async function previewAssignment(annotatorName, taskType, seed = '') {
-  const pool = await getMainVideoPool();
-  const n = config.assignment.videosPerCoder || pool.length;
+  let pool = await getMainVideoPool();
+  const { videosPerCoder, sameClipsWithinTask } = config.assignment;
+  if (videosPerCoder && sameClipsWithinTask) pool = taskClips(pool, taskType, videosPerCoder);
+  const n = videosPerCoder || pool.length;
   const key = (v) => crypto.createHash('sha1').update(`${annotatorName}|${taskType}|${seed}|${v}`).digest('hex');
   return pool.map(v => [key(v), v]).sort((a, b) => a[0].localeCompare(b[0])).slice(0, n).map(([, v]) => v);
 }
 
-function summarizeTraining(attempts) {
-  const { maxAttempts } = config.training;
+// The coder's clip list with the attention checks slipped in: a check with after = 20 comes right
+// after the coder's 20th own clip. The page isn't told which clips are checks.
+function withAttentionChecks(videos, taskType) {
+  const list = [...videos];
+  config.attentionChecks[taskType]
+    .filter(check => check.after <= videos.length)
+    .forEach((check, i) => list.splice(check.after + i, 0, check.videoFilename));
+  return list;
+}
+
+const attentionCheckFor = (taskType, videoFilename) =>
+  config.attentionChecks[taskType].find(check => check.videoFilename === videoFilename);
+
+function summarizeTraining(attempts, taskType = 'do') {
+  const { maxAttempts } = config.trainingFor(taskType);
   return {
     attemptsUsed: attempts.length,
     maxAttempts,
@@ -210,11 +282,11 @@ function summarizeTraining(attempts) {
 }
 
 async function trainingStatus(annotatorName, taskType) {
-  return summarizeTraining(await store.listTrainingAttempts({ annotatorName, taskType }));
+  return summarizeTraining(await store.listTrainingAttempts({ annotatorName, taskType }), taskType);
 }
 
-const ANNOTATION_CSV_FIELDS = ['annotatorName', 'taskType', 'videoFilename', 'isTraining', 'attemptNumber',
-  'primaryActivity', 'primaryActivityOther', 'anyoneInteracting', 'updatedAt'];
+const ANNOTATION_CSV_FIELDS = ['batch', 'annotatorName', 'taskType', 'videoFilename', 'isTraining', 'attemptNumber',
+  'isAttentionCheck', 'primaryActivity', 'primaryActivityOther', 'anyoneInteracting', 'note', 'updatedAt'];
 
 function sendAnnotationsCSV(res, annotations, filename) {
   const stringifier = createObjectCsvStringifier({
@@ -225,6 +297,7 @@ function sendAnnotationsCSV(res, annotations, filename) {
     taskType: a.taskType || 'do',
     isTraining: !!a.isTraining,
     attemptNumber: a.attemptNumber ?? '',
+    isAttentionCheck: !!a.isAttentionCheck,
     updatedAt: a.updatedAt ? new Date(a.updatedAt).toISOString() : ''
   }));
   res.setHeader('Content-Type', 'text/csv');
@@ -239,6 +312,13 @@ const timestamp = () => new Date().toISOString().replace(/[:.]/g, '-');
 // ============================================================================
 
 app.get('/', (req, res) => res.redirect('/experiment/activities.html'));
+// A line per page open (before any login), so visitors who get stuck early still show up in the log.
+// No IDs are logged: only whether the link came from Prolific, and the browser.
+app.get('/experiment/activities.html', (req, res, next) => {
+  const browser = (req.get('User-Agent') || '?').replace(/^Mozilla\/5\.0 /, '').slice(0, 120);
+  console.log(`Page opened${req.query.PROLIFIC_PID ? ' from a Prolific link' : ''}: ${browser}`);
+  next();
+});
 app.use('/experiment', express.static(path.join(__dirname, 'public')));
 app.use('/videos', requireAuth, express.static(config.videos.mainDir));
 config.videos.trainingDirs.forEach(dir => app.use('/training-videos', requireAuth, express.static(dir)));
@@ -252,7 +332,7 @@ const userLimiter = createLoginLimiter({ maxFailures: 10 });
 const ipLimiter = createLoginLimiter({ maxFailures: 50 });
 
 app.post('/api/auth/login', (req, res) => {
-  if (!usingAccounts) return res.status(400).json({ error: 'Accounts are not enabled' });
+  if (!usingLogins) return res.status(400).json({ error: 'Accounts are not enabled' });
   const username = String(req.body.username || '').trim();
   const userKey = username.toLowerCase();
   if (userLimiter.isBlocked(userKey) || ipLimiter.isBlocked(req.ip)) {
@@ -274,24 +354,80 @@ app.post('/api/auth/login', (req, res) => {
   });
 });
 
+// Prolific mode: participants arrive with ?type=do|see&PROLIFIC_PID=…&STUDY_ID=…&SESSION_ID=… in the
+// study link. The Prolific ID is their coder ID, so they come back to their own progress, and they
+// are held to the link's task: someone who started one task can't take part in the other.
+const PROLIFIC_ID_PATTERN = /^[a-f0-9]{24}$/i;
+
+app.post('/api/auth/prolific', asyncRoute(async (req, res) => {
+  if (config.authMode !== 'prolific') return res.status(400).json({ error: 'Prolific mode is not enabled' });
+  if (config.prolificRequiresLogin) return res.status(403).json({ error: 'Please log in with the username and password you were given.' });
+  const pid = String(req.body.pid || '').trim();
+  if (!PROLIFIC_ID_PATTERN.test(pid)) {
+    return res.status(400).json({ error: 'This link is incomplete. Please open the study from Prolific.' });
+  }
+  // The Prolific ID stays in the participants table; the coder ID everywhere else is a local ID
+  const prolific = {
+    studyId: String(req.body.studyId || '').slice(0, 64),
+    sessionId: String(req.body.sessionId || '').slice(0, 64)
+  };
+  const localId = await store.participantVisit(pid, prolific);
+  // The task is fixed on the participant's first visit, before they see any clips: the link's task,
+  // or for a link without one, the task with fewer coders so far
+  const taskType = getTaskType(req);
+  const lockedTaskType = await store.claimTaskType(localId, taskType || await taskWithFewerCoders());
+  if (taskType && lockedTaskType !== taskType) {
+    console.warn(`Prolific participant ${localId} turned away from ${taskType}: already took part in ${lockedTaskType}`);
+    return res.status(403).json({ error: 'You have already taken part in the other version of this study, so you can’t take part in this one. Please return this study on Prolific.' });
+  }
+  req.session.regenerate(err => {
+    if (err) return res.status(500).json({ error: 'Could not start session' });
+    const user = { username: localId, admin: false };
+    req.session.user = { ...user, lockedTaskType, batch: config.batch };
+    console.log(`Prolific participant ${localId}: ${lockedTaskType}`);
+    res.json({ success: true, user });
+  });
+}));
+
+// prolificRequiresLogin: after a password login from a Prolific link, record which Prolific ID used which account
+app.post('/api/auth/prolific-link', requireAuth, (req, res) => {
+  const pid = String(req.body.pid || '').trim();
+  if (config.authMode !== 'prolific' || !PROLIFIC_ID_PATTERN.test(pid)) return res.json({ success: false });
+  const clean = (v) => String(v || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+  const line = [new Date().toISOString(), config.batch, req.session.user.username, pid, clean(req.body.studyId), clean(req.body.sessionId)].join(',') + '\n';
+  const file = path.join(__dirname, 'data', 'prolific_logins.csv');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, 'time,batch,username,prolificPid,studyId,sessionId\n');
+  fs.appendFileSync(file, line);
+  console.log(`Prolific link login: ${req.session.user.username}`);
+  res.json({ success: true });
+});
+
 app.post('/api/auth/logout', (req, res) => {
   req.session.destroy(() => res.json({ success: true }));
 });
 
 // devMode: whether dev mode is on for this request (see isDev)
 app.get('/api/auth/me', (req, res) => {
-  res.json({ user: usingAccounts ? (req.session.user || null) : null, devMode: isDev(req) });
+  res.json({ user: usingLogins ? (req.session.user || null) : null, devMode: isDev(req) });
 });
 
 // Public: everything the client needs before login
 app.get('/api/config', (req, res) => {
   res.json({
     authMode: config.authMode,
+    prolificRequiresLogin: config.prolificRequiresLogin,
+    assignTask: config.assignTask,
     devMode: config.devMode,
     testMode: config.testMode,
     training: config.training,
+    trainingByTask: config.trainingByTask,
+    // Comprehension questions without their answers (answers are only returned after grading)
+    comprehension: Object.fromEntries(Object.entries(config.comprehension).map(([t, qs]) =>
+      [t, qs.map(({ id, question, options }) => ({ id, question, options }))])),
     assignment: config.assignment,
-    activities: config.activities
+    // Without the quiz: its answers would be in it
+    activities: { ...config.activities, comprehension: undefined },
+    coderTaskTypes: CODER_TASK_TYPES
   });
 });
 
@@ -311,6 +447,29 @@ app.get('/api/health', requireAdmin, (req, res) => {
 app.post('/api/login', requireAuth, requireAnnotator, asyncRoute(async (req, res) => {
   const user = await store.upsertUser(req.annotatorName);
   res.json({ success: true, user: { name: user.name, createdAt: user.createdAt } });
+}));
+
+// Prolific mode: the task with fewer coders locked to it so far (random on a tie)
+async function taskWithFewerCoders() {
+  const counts = Object.fromEntries(CODER_TASK_TYPES.map(t => [t, 0]));
+  (await store.listUsers()).forEach(u => { if (u.lockedTaskType in counts) counts[u.lockedTaskType]++; });
+  const fewest = Math.min(...Object.values(counts));
+  const tied = CODER_TASK_TYPES.filter(t => counts[t] === fewest);
+  return tied[Math.floor(Math.random() * tied.length)];
+}
+
+// Prolific mode: the coder's one task. A coder whose link names no task gets the task with fewer
+// coders so far (random on a tie); a coder who already started one keeps it.
+app.post('/api/task', requireAuth, requireAnnotator, asyncRoute(async (req, res) => {
+  const user = req.session.user;
+  if (!config.assignTask || !user || user.admin) {
+    return res.status(400).json({ error: 'Tasks are only assigned to coders when the server assigns tasks' });
+  }
+  if (!user.lockedTaskType) {
+    user.lockedTaskType = await store.claimTaskType(user.username, await taskWithFewerCoders());
+    console.log(`Task for ${user.username}: ${user.lockedTaskType}`);
+  }
+  res.json({ success: true, taskType: user.lockedTaskType });
 }));
 
 // ============================================================================
@@ -341,7 +500,7 @@ app.get('/api/training/practice-set', requireAuth, requireAnnotator, requireTask
     annotatorName: req.annotatorName,
     taskType: req.taskType,
     attemptNumber,
-    videosPerAttempt: config.training.videosPerAttempt
+    videosPerAttempt: config.trainingFor(req.taskType).videosPerAttempt
   }).map(g => ({ videoFilename: g.videoFilename }));
 
   if (videos.length === 0) {
@@ -355,6 +514,15 @@ app.post('/api/training/attempts', requireAuth, requireAnnotator, requireTaskTyp
   const { annotatorName, taskType } = req;
   const attemptNumber = parseInt(req.body.attemptNumber, 10);
   const responses = Array.isArray(req.body.responses) ? req.body.responses : [];
+  const training = config.trainingFor(taskType);
+  // Tasks with a comprehension check pass only if both the clips and the questions reach their thresholds
+  const questions = config.comprehension[taskType] || [];
+  const comprehension = questions.length ? gradeComprehension(questions, req.body.comprehension) : null;
+  if (questions.length && !comprehension) {
+    return res.status(400).json({ error: 'Answer every comprehension question' });
+  }
+  const isPassed = (graded) => graded.score >= training.passThreshold &&
+    (!comprehension || comprehension.score >= training.comprehensionPassThreshold);
 
   // Dev mode is a sandbox: grade and show feedback, but record nothing
   if (isDev(req)) {
@@ -362,10 +530,10 @@ app.post('/api/training/attempts', requireAuth, requireAnnotator, requireTaskTyp
     if (!graded || graded.nTotal === 0) {
       return res.status(400).json({ error: 'Responses do not match the gold standard clips' });
     }
-    const passed = graded.score >= config.training.passThreshold;
-    const { maxAttempts } = config.training;
+    const passed = isPassed(graded);
+    const { maxAttempts } = training;
     return res.json({
-      success: true, devMode: true, attemptNumber, passed, ...graded,
+      success: true, devMode: true, attemptNumber, passed, ...graded, comprehension,
       status: { attemptsUsed: attemptNumber, maxAttempts, attemptsRemaining: Math.max(0, maxAttempts - attemptNumber), passed }
     });
   }
@@ -374,7 +542,7 @@ app.post('/api/training/attempts', requireAuth, requireAnnotator, requireTaskTyp
   if (!(attemptNumber >= 1) || attemptNumber > previous.length + 1) {
     return res.status(400).json({ error: `Expected attempt number ${previous.length + 1}` });
   }
-  if (attemptNumber > config.training.maxAttempts) {
+  if (attemptNumber > training.maxAttempts) {
     return res.status(403).json({ error: 'No training attempts remaining' });
   }
 
@@ -382,7 +550,7 @@ app.post('/api/training/attempts', requireAuth, requireAnnotator, requireTaskTyp
   if (!graded || graded.nTotal === 0) {
     return res.status(400).json({ error: 'Responses do not match the gold standard clips' });
   }
-  const passed = graded.score >= config.training.passThreshold;
+  const passed = isPassed(graded);
 
   for (const r of graded.results) {
     await store.saveAnnotation({
@@ -397,10 +565,14 @@ app.post('/api/training/attempts', requireAuth, requireAnnotator, requireTaskTyp
     results: graded.results.map(r => ({
       videoFilename: r.videoFilename, correct: r.correct,
       primaryCorrect: r.primaryCorrect, interactingCorrect: r.interactingCorrect
-    }))
+    })),
+    comprehension: comprehension && {
+      nCorrect: comprehension.nCorrect, nTotal: comprehension.nTotal, score: comprehension.score,
+      answers: Object.fromEntries(comprehension.results.map(r => [r.id, r.chosen]))
+    }
   });
 
-  res.json({ success: true, attemptNumber, passed, ...graded, status: await trainingStatus(annotatorName, taskType) });
+  res.json({ success: true, attemptNumber, passed, ...graded, comprehension, status: await trainingStatus(annotatorName, taskType) });
 }));
 
 app.post('/api/training/reload-gold-standards', requireAdmin, asyncRoute(async (req, res) => {
@@ -417,7 +589,8 @@ app.get('/api/assignment', requireAuth, requireAnnotator, requireTaskType, async
   const { annotatorName, taskType } = req;
   // Dev mode: a preview set that is never stored, so it uses no coder slots and has no saved progress
   if (isDev(req)) {
-    return res.json({ success: true, devMode: true, videos: await previewAssignment(annotatorName, taskType, previewSeed(req)), annotations: {} });
+    const videos = withAttentionChecks(await previewAssignment(annotatorName, taskType, previewSeed(req)), taskType);
+    return res.json({ success: true, devMode: true, videos, annotations: {} });
   }
   if (!(await trainingStatus(annotatorName, taskType)).passed) {
     return res.status(403).json({ error: 'Training must be passed before the main task' });
@@ -425,20 +598,24 @@ app.get('/api/assignment', requireAuth, requireAnnotator, requireTaskType, async
 
   const assignment = await getOrCreateAssignment(annotatorName, taskType);
   const done = await store.findAnnotations({ annotatorName, taskType, isTraining: false });
-  const assigned = new Set(assignment.videos);
+  const videos = withAttentionChecks(assignment.videos, taskType);
+  const assigned = new Set(videos);
   const annotations = {};
   done.filter(a => assigned.has(a.videoFilename)).forEach(a => {
     annotations[a.videoFilename] = {
       primaryActivity: a.primaryActivity,
       primaryActivityOther: a.primaryActivityOther || '',
-      anyoneInteracting: a.anyoneInteracting
+      anyoneInteracting: a.anyoneInteracting,
+      note: a.note || ''
     };
   });
-  res.json({ success: true, videos: assignment.videos, annotations });
+  res.json({ success: true, videos, annotations });
 }));
 
 app.post('/api/annotations', requireAuth, requireAnnotator, requireTaskType, asyncRoute(async (req, res) => {
   const { videoFilename, primaryActivity, primaryActivityOther, anyoneInteracting } = req.body;
+  // Optional note about the clip, capped at 2000 characters
+  const note = typeof req.body.note === 'string' ? req.body.note.trim().slice(0, 2000) : '';
   const activities = config.activities[req.taskType];
 
   if (!activities.includes(primaryActivity)) {
@@ -449,27 +626,84 @@ app.post('/api/annotations', requireAuth, requireAnnotator, requireTaskType, asy
   }
   // Dev mode: validate the answer like a real save, but store nothing
   if (isDev(req)) {
-    if (!(await previewAssignment(req.annotatorName, req.taskType, previewSeed(req))).includes(videoFilename)) {
+    const preview = await previewAssignment(req.annotatorName, req.taskType, previewSeed(req));
+    if (!withAttentionChecks(preview, req.taskType).includes(videoFilename)) {
       return res.status(400).json({ error: 'This clip is not in your dev preview set' });
     }
     return res.json({ success: true, devMode: true });
   }
   const assignment = await store.getAssignment(req.annotatorName, req.taskType);
-  if (!assignment || !assignment.videos.includes(videoFilename)) {
+  if (!assignment || !withAttentionChecks(assignment.videos, req.taskType).includes(videoFilename)) {
     return res.status(400).json({ error: 'This clip is not assigned to you' });
   }
 
-  const annotation = await store.saveAnnotation({
+  const doc = {
     annotatorName: req.annotatorName,
     taskType: req.taskType,
     isTraining: false,
     attemptNumber: null,
+    isAttentionCheck: !!attentionCheckFor(req.taskType, videoFilename),
     videoFilename,
     primaryActivity,
     primaryActivityOther: primaryActivity === 'other' ? (primaryActivityOther || '').trim() : '',
-    anyoneInteracting
-  });
+    anyoneInteracting,
+    note
+  };
+  // An admin changing an answer they already saved: keep the old values in `revisions`
+  let revisions = [];
+  if (req.session.user?.admin) {
+    const [prev] = await store.findAnnotations({ annotatorName: req.annotatorName, taskType: req.taskType,
+      isTraining: false, videoFilename });
+    if (prev) {
+      revisions = ['primaryActivity', 'primaryActivityOther', 'anyoneInteracting', 'note']
+        .filter(f => (prev[f] || '') !== (doc[f] || ''))
+        .map(f => ({ field: f, from: prev[f] || '', to: doc[f] || '', why: `revised on the site by ${req.session.user.username}`, at: new Date() }));
+      if (revisions.length) console.log(`${req.annotatorName} revised ${videoFilename} (${req.taskType}): ${revisions.map(r => r.field).join(', ')}`);
+    }
+  }
+  const annotation = await store.saveAnnotation(doc, revisions);
   res.json({ success: true, annotation });
+}));
+
+// Prolific mode: the completion link, only once the coder has annotated every assigned clip, so the
+// code can't be read early. Coders who use up their practice attempts without passing get
+// PROLIFIC_FAILED_TRAINING_CODE instead. Until a code is set in .env, its link is a placeholder.
+const PROLIFIC_PLACEHOLDER_URL = 'https://www.google.com';
+
+app.get('/api/prolific/completion', requireAuth, requireAnnotator, requireTaskType, asyncRoute(async (req, res) => {
+  if (config.authMode !== 'prolific') return res.status(400).json({ error: 'Prolific mode is not enabled' });
+  const { annotatorName, taskType } = req;
+  const sendCode = (code, reason) => {
+    if (!code) {
+      console.warn(`⚠ No Prolific code in .env for ${reason}; sending ${annotatorName} to ${PROLIFIC_PLACEHOLDER_URL}`);
+      return res.json({ success: true, reason, code: null, url: PROLIFIC_PLACEHOLDER_URL });
+    }
+    res.json({ success: true, reason, code, url: `https://app.prolific.com/submissions/complete?cc=${encodeURIComponent(code)}` });
+  };
+
+  const training = await trainingStatus(annotatorName, taskType);
+  if (!training.passed) {
+    if (training.attemptsRemaining === 0) return sendCode(process.env.PROLIFIC_FAILED_TRAINING_CODE, 'failedTraining');
+    return res.status(403).json({ error: 'Training is not finished' });
+  }
+  const assignment = await store.getAssignment(annotatorName, taskType);
+  const videos = assignment ? withAttentionChecks(assignment.videos, taskType) : [];
+  const done = new Set((await store.findAnnotations({ annotatorName, taskType, isTraining: false }))
+    .map(a => a.videoFilename));
+  if (videos.length === 0 || !videos.every(v => done.has(v))) {
+    return res.status(403).json({ error: 'Annotate all your clips first' });
+  }
+  sendCode(process.env.PROLIFIC_COMPLETION_CODE, 'complete');
+}));
+
+// Optional comments from the feedback screen at the end (after the main task or failed training)
+app.post('/api/feedback', requireAuth, requireAnnotator, requireTaskType, asyncRoute(async (req, res) => {
+  const text = String(req.body.text || '').trim().slice(0, 5000);
+  const outcome = ['completed', 'failedTraining'].includes(req.body.outcome) ? req.body.outcome : '';
+  if (!text) return res.status(400).json({ error: 'Feedback is empty' });
+  if (isDev(req)) return res.json({ success: true, devMode: true });
+  await store.saveFeedback({ annotatorName: req.annotatorName, taskType: req.taskType, outcome, text });
+  res.json({ success: true });
 }));
 
 // The coder's own annotations as CSV
@@ -483,17 +717,21 @@ app.get('/api/export', requireAuth, requireAnnotator, asyncRoute(async (req, res
 // ROUTES - Admin (training status and coverage)
 // ============================================================================
 
+// ?batch= shows another version (batch) than the current one
 app.get('/api/admin/status', requireAdmin, asyncRoute(async (req, res) => {
-  const pool = await getMainVideoPool();
+  const batch = galleryBatch(req);
+  const isCurrent = batch === config.batch;
+  const pool = await poolForBatch(batch);
   const users = await store.listUsers();
-  const names = new Set(users.map(u => u.name));
+  // An earlier batch lists only the coders who took part in it
+  const names = new Set(isCurrent ? users.map(u => u.name) : []);
   const coders = {};
   const coverage = {};
 
   for (const taskType of TASK_TYPES) {
-    const attempts = await store.listTrainingAttempts({ taskType });
-    const assignments = await store.listAssignments(taskType);
-    const annotations = await store.findAnnotations({ taskType, isTraining: false });
+    const attempts = await store.listTrainingAttempts({ taskType, batch });
+    const assignments = await store.listAssignments(taskType, batch);
+    const annotations = await store.findAnnotations({ taskType, isTraining: false, batch });
     attempts.forEach(a => names.add(a.annotatorName));
     assignments.forEach(a => names.add(a.annotatorName));
 
@@ -511,13 +749,25 @@ app.get('/api/admin/status', requireAdmin, asyncRoute(async (req, res) => {
       for (const v of a.videos) if (assignedByClip.has(v)) assignedByClip.set(v, assignedByClip.get(v) + 1);
     }
 
+    // Attention checks: answered / passed (primary activity matches) per coder
+    const checksByCoder = new Map();
+    for (const a of annotations) {
+      const check = a.isAttentionCheck && attentionCheckFor(taskType, a.videoFilename);
+      if (!check) continue;
+      const result = checksByCoder.get(a.annotatorName) || { answered: 0, passed: 0 };
+      result.answered++;
+      if (a.primaryActivity === check.primaryActivity) result.passed++;
+      checksByCoder.set(a.annotatorName, result);
+    }
+
     for (const name of names) {
       coders[name] = coders[name] || { name };
       const mine = attempts.filter(a => a.annotatorName === name);
       coders[name][taskType] = {
         training: summarizeTraining(mine),
         assigned: assignmentByCoder.get(name)?.size || 0,
-        completed: doneByCoder.get(name) || 0
+        completed: doneByCoder.get(name) || 0,
+        attentionChecks: { total: config.attentionChecks[taskType].length, answered: 0, passed: 0, ...checksByCoder.get(name) }
       };
     }
 
@@ -537,26 +787,54 @@ app.get('/api/admin/status', requireAdmin, asyncRoute(async (req, res) => {
   }
 
   // Fill in modalities a coder never started
-  const blank = { training: summarizeTraining([]), assigned: 0, completed: 0 };
-  const coderList = Object.values(coders).map(c => ({ do: blank, see: blank, ...c }))
+  const blank = { training: summarizeTraining([]), assigned: 0, completed: 0, attentionChecks: { answered: 0, passed: 0 } };
+  const coderList = Object.values(coders).map(c => ({ ...Object.fromEntries([...MAIN_TASK_TYPES, ...CODER_TASK_TYPES].map(t => [t, blank])), ...c }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
   res.json({
     success: true,
-    config: { training: config.training, assignment: config.assignment },
+    config: { batch, currentBatch: config.batch, training: config.training, assignment: config.assignment, coderTaskTypes: CODER_TASK_TYPES },
     coders: coderList,
     coverage,
     goldStandardWarnings: goldStandards.warnings
   });
 }));
 
+// ?batch=<name> exports an earlier batch instead of the current one
+const requestedBatch = (req) => String(req.query.batch || '').trim() || undefined;
+
 app.get('/api/admin/export', requireAdmin, asyncRoute(async (req, res) => {
   const taskType = getTaskType(req);
-  const filter = { taskType: taskType || undefined };
+  const batch = requestedBatch(req) || config.batch;
+  const filter = { taskType: taskType || undefined, batch };
   if (req.query.training === 'true') filter.isTraining = true;
   if (req.query.training === 'false') filter.isTraining = false;
   const annotations = await store.findAnnotations(filter);
-  sendAnnotationsCSV(res, annotations, `all_annotations_${taskType || 'all'}_${timestamp()}.csv`);
+  sendAnnotationsCSV(res, annotations, `all_annotations_${batch}_${taskType || 'all'}_${timestamp()}.csv`);
+}));
+
+// Prolific mode: which local ID belongs to which Prolific ID, for payments and bonuses. Keep it
+// separate from the annotation data.
+app.get('/api/admin/participants.csv', requireAdmin, asyncRoute(async (req, res) => {
+  const fields = ['localId', 'prolificPid', 'studyId', 'sessionId', 'createdAt', 'lastVisitAt'];
+  const stringifier = createObjectCsvStringifier({ header: fields.map(id => ({ id, title: id })) });
+  const rows = (await store.listParticipants()).map(p => ({
+    ...p,
+    createdAt: new Date(p.createdAt).toISOString(),
+    lastVisitAt: p.lastVisitAt ? new Date(p.lastVisitAt).toISOString() : ''
+  }));
+  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Disposition', `attachment; filename="prolific_ids_${timestamp()}.csv"`);
+  res.send(stringifier.getHeaderString() + stringifier.stringifyRecords(rows));
+}));
+
+app.get('/api/admin/feedback.csv', requireAdmin, asyncRoute(async (req, res) => {
+  const fields = ['batch', 'annotatorName', 'taskType', 'outcome', 'text', 'updatedAt'];
+  const stringifier = createObjectCsvStringifier({ header: fields.map(id => ({ id, title: id })) });
+  const rows = (await store.listFeedback(requestedBatch(req))).map(f => ({ ...f, updatedAt: new Date(f.updatedAt).toISOString() }));
+  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Disposition', `attachment; filename="feedback_${timestamp()}.csv"`);
+  res.send(stringifier.getHeaderString() + stringifier.stringifyRecords(rows));
 }));
 
 // ============================================================================
@@ -578,7 +856,7 @@ function goldRowProblems(row) {
   const taskType = (row.modality || '').trim().toLowerCase();
   const label = (row.primary_activity || '').trim().toLowerCase();
   const problems = [];
-  if (!TASK_TYPES.includes(taskType)) {
+  if (!MAIN_TASK_TYPES.includes(taskType)) {
     problems.push(`task is "${row.modality || ''}"; choose Doing or Seeing`);
   } else if (!config.activities[taskType].includes(label)) {
     problems.push(`"${row.primary_activity}" is not in the ${taskType} activity list`);
@@ -624,7 +902,7 @@ app.post('/api/admin/gold/:index', requireAdmin, asyncRoute(async (req, res) => 
   }
   if (req.body.modality !== undefined) {
     updates.modality = String(req.body.modality).trim();
-    if (!TASK_TYPES.includes(updates.modality)) return res.status(400).json({ error: "task must be 'do' or 'see'" });
+    if (!MAIN_TASK_TYPES.includes(updates.modality)) return res.status(400).json({ error: "task must be 'do' or 'see'" });
     const duplicate = rows.findIndex((r, j) => j !== i && r.video_filename === row.video_filename &&
       (r.modality || '').trim().toLowerCase() === updates.modality);
     if (duplicate >= 0) {
@@ -694,7 +972,7 @@ function loadOriginalPass() {
     const data = JSON.parse(fs.readFileSync(ORIGINAL_PASS_PATH, 'utf8'));
     // Earlier answers per old clip name, tagged with the pass they came from
     data.answers = { do: new Map(), see: new Map() };
-    for (const taskType of TASK_TYPES) {
+    for (const taskType of MAIN_TASK_TYPES) {
       const add = (clip, pass) => {
         const list = data.answers[taskType].get(clip.key) || [];
         list.push(...clip.votes.map(v => ({ ...v, pass })));
@@ -818,8 +1096,29 @@ function seededShuffle(items, seed) {
 //            answers saved in this app. All clips are returned; the page filters them.
 //   model    every clip the model labeled, with any answers from the original pass and the model
 //            validation pass. Filtered and paged here, since there are ~300k.
+// The gallery shows one batch: ?batch= (default the current one). The current batch lists the main clip pool;
+// an earlier batch lists the clips annotated in it
+const galleryBatch = (req) => String(req.query.batch || '').trim() || config.batch;
+async function poolForBatch(batch) {
+  if (batch === config.batch) return getMainVideoPool();
+  const as = await store.findAnnotations({ batch, isTraining: false });
+  return [...new Set(as.map(a => a.videoFilename))].sort();
+}
+
+app.get('/api/admin/batches', requireAdmin, asyncRoute(async (req, res) => {
+  const byBatch = new Map([[config.batch, { batch: config.batch, current: true, main: {}, practice: {} }]]);
+  for (const r of await store.listBatches()) {
+    if (!r.batch) continue;
+    if (!byBatch.has(r.batch)) byBatch.set(r.batch, { batch: r.batch, current: false, main: {}, practice: {} });
+    const b = byBatch.get(r.batch)[r.isTraining ? 'practice' : 'main'];
+    b[r.taskType] = (b[r.taskType] || 0) + r.n;
+  }
+  res.json({ success: true, current: config.batch, batches: [...byBatch.values()] });
+}));
+
 app.get('/api/admin/gallery', requireAdmin, requireTaskType, asyncRoute(async (req, res) => {
   const { taskType } = req;
+  const batch = galleryBatch(req);
   const activityList = config.activities[taskType];
   const gold = await goldRowsByClip();
   const goldFor = (...names) => [...new Map([...new Set(names.filter(Boolean))]
@@ -829,7 +1128,7 @@ app.get('/api/admin/gallery', requireAdmin, requireTaskType, asyncRoute(async (r
 
   if (req.query.source !== 'model') {
     const latest = new Map();
-    for (const a of await store.findAnnotations({ taskType, isTraining: false })) {
+    for (const a of await store.findAnnotations({ taskType, isTraining: false, batch })) {
       const key = `${a.videoFilename}|${a.annotatorName}`;
       const prev = latest.get(key);
       if (!prev || new Date(a.updatedAt) > new Date(prev.updatedAt)) latest.set(key, a);
@@ -842,10 +1141,11 @@ app.get('/api/admin/gallery', requireAdmin, requireTaskType, asyncRoute(async (r
         primaryActivity: a.primaryActivity,
         primaryActivityOther: a.primaryActivityOther || '',
         anyoneInteracting: a.anyoneInteracting,
+        note: a.note || '',
         updatedAt: a.updatedAt
       });
     }
-    const clips = (await getMainVideoPool()).map(videoFilename => {
+    const clips = (await poolForBatch(batch)).map(videoFilename => {
       const row = index?.byVideo.get(videoFilename);
       return {
         key: videoFilename,
@@ -853,12 +1153,12 @@ app.get('/api/admin/gallery', requireAdmin, requireTaskType, asyncRoute(async (r
         src: `/videos/${encodeURIComponent(videoFilename)}`,
         votes: votes.get(videoFilename) || [],
         model: detectionSummary(row),
-        earlier: row ? earlier?.answers[taskType].get(row.key) || [] : [],
+        earlier: row ? earlier?.answers[taskType]?.get(row.key) || [] : [],
         gold: goldFor(videoFilename)
       };
     });
     const labels = clips.flatMap(c => [...c.votes, ...c.earlier].flatMap(answerLabels).concat(c.model?.activity));
-    return res.json({ success: true, source: 'current', taskType, activities: config.activities, total: clips.length,
+    return res.json({ success: true, source: 'current', taskType, batch, activities: config.activities, total: clips.length,
       clips, labelMap: labelMap(labels, activityList) });
   }
 
@@ -874,7 +1174,7 @@ app.get('/api/admin/gallery', requireAdmin, requireTaskType, asyncRoute(async (r
     if (!mapped.has(label)) mapped.set(label, asCurrent(label, activityList));
     return mapped.get(label);
   };
-  const answersFor = (row) => earlier?.answers[taskType].get(row.key) || [];
+  const answersFor = (row) => earlier?.answers[taskType]?.get(row.key) || [];
 
   let rows = index.rows.filter(row => {
     if (req.query.requireVideo !== 'false' && !row.video) return false;
@@ -946,12 +1246,18 @@ app.get('/api/admin/gallery/video', requireAdmin, (req, res) => {
 
 // Add a clip to gold_standards.csv. Model-detected clips are first copied into the training folder
 // under their 2026.1 name. The previous CSV is kept in backups/.
+// Agreement, video LLM ratings and gold difficulty (lib/gallery_stats.js)
+require('./lib/gallery_stats').register(app, {
+  requireAdmin, requireTaskType, asyncRoute, getStore: () => store, getMainVideoPool, goldPath: GOLD_PATH, galleryBatch, poolForBatch,
+  readCSVWithHeader, inTrainingDirs, activities: config.activities, taskTypes: CODER_TASK_TYPES
+});
+
 app.post('/api/admin/gold', requireAdmin, asyncRoute(async (req, res) => {
   const body = req.body || {};
   const modality = String(body.modality || '').trim();
   const fields = Object.fromEntries(GOLD_EDITABLE.map(f => [f, String(body[f] ?? '').trim()]));
 
-  if (!TASK_TYPES.includes(modality)) return res.status(400).json({ error: "modality must be 'do' or 'see'" });
+  if (!MAIN_TASK_TYPES.includes(modality)) return res.status(400).json({ error: "modality must be 'do' or 'see'" });
   if (!config.activities[modality].includes(fields.primary_activity)) {
     return res.status(400).json({ error: `"${fields.primary_activity}" is not a ${modality} activity` });
   }
@@ -1013,35 +1319,45 @@ app.post('/api/admin/gold', requireAdmin, asyncRoute(async (req, res) => {
 // ============================================================================
 
 async function reloadGoldStandards() {
-  goldStandards = await loadGoldStandards({
-    csvPath: GOLD_PATH,
+  const load = (csvPath, taskTypes) => loadGoldStandards({
+    csvPath, taskTypes,
     activities: config.activities,
     trainingDirs: config.videos.trainingDirs,
     requireFiles: !config.testMode
   });
+  goldStandards = await load(GOLD_PATH, MAIN_TASK_TYPES);
 }
 
 async function start() {
   const mongoUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/activity_annotations';
   let sessionStore;
   if (config.testMode) {
-    store = createMemoryStore();
+    store = createMemoryStore(config.batch);
     console.log('✓ TEST MODE: in-memory storage (data is lost on restart), placeholder videos, auth disabled');
   } else {
-    store = await createMongoStore(mongoUri);
+    store = await createMongoStore(mongoUri, config.batch);
     sessionStore = require('connect-mongo').create({ mongoUrl: mongoUri });
   }
+  console.log(`✓ Batch: ${config.batch} (annotations, assignments and training are stored under it)`);
   if (config.devMode) console.log('✓ DEV MODE: skip controls enabled, training gates relaxed');
-  if (usingAccounts) {
+  if (usingLogins) {
     const count = readUsers(config.usersPath).length;
     console.log(`✓ Accounts: ${count} user(s) in ${config.usersPath}`);
     if (count === 0) console.warn('⚠ No accounts yet; add one with: npm run users -- add <username> --admin');
     if (!process.env.SESSION_SECRET && !config.testMode) console.warn('⚠ SESSION_SECRET is not set; set it in .env');
+    if (config.authMode === 'prolific') {
+      console.log('✓ Prolific mode: participants log in with the PROLIFIC_PID in their study link');
+      for (const name of ['PROLIFIC_COMPLETION_CODE', 'PROLIFIC_FAILED_TRAINING_CODE']) {
+        if (!process.env[name]) console.warn(`⚠ ${name} is not set in .env; its link goes to ${PROLIFIC_PLACEHOLDER_URL} for now`);
+      }
+    }
   } else if (!config.testMode) {
     console.warn('⚠ auth.mode is "none": anyone can annotate under any ID and open the admin page');
   }
 
   sessionMiddleware = session({
+    // Its own cookie name, so a second server on the same host doesn't log people out of this one
+    name: process.env.SESSION_COOKIE_NAME || 'connect.sid',
     secret: process.env.SESSION_SECRET || 'secret-key-temp',
     resave: false,
     saveUninitialized: false,
@@ -1051,14 +1367,14 @@ async function start() {
       maxAge: 1000 * 60 * 60 * 8,
       httpOnly: true,
       sameSite: 'lax',
-      secure: server instanceof require('https').Server
+      secure: usingHttps
     }
   });
 
   await reloadGoldStandards();
 
   server.listen(PORT, '0.0.0.0', () => {
-    const protocol = server instanceof require('https').Server ? 'https' : 'http';
+    const protocol = usingHttps ? 'https' : 'http';
     console.log(`✓ Activity annotations at ${protocol}://localhost:${PORT}/experiment/activities.html`);
     console.log(`✓ Admin dashboard at ${protocol}://localhost:${PORT}/experiment/admin.html`);
   });

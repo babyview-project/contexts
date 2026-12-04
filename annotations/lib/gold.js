@@ -54,9 +54,10 @@ function videoExists(filename, dirs) {
   return dirs.some(dir => fs.existsSync(path.join(dir, filename)));
 }
 
-// Returns { do: { examples, gold }, see: { examples, gold }, warnings }
-async function loadGoldStandards({ csvPath, activities, trainingDirs, requireFiles }) {
-  const result = { do: { examples: [], gold: [] }, see: { examples: [], gold: [] }, warnings: [] };
+// Returns { <taskType>: { examples, gold }, ..., warnings } for taskTypes (the values allowed in the
+// modality column). An empty anyone_interacting means that answer isn't graded for the clip.
+async function loadGoldStandards({ csvPath, activities, trainingDirs, requireFiles, taskTypes = ['do', 'see'] }) {
+  const result = { ...Object.fromEntries(taskTypes.map(t => [t, { examples: [], gold: [] }])), warnings: [] };
   const warn = (msg) => { result.warnings.push(msg); console.warn('⚠ ' + msg); };
 
   if (!fs.existsSync(csvPath)) {
@@ -66,7 +67,7 @@ async function loadGoldStandards({ csvPath, activities, trainingDirs, requireFil
 
   const rows = await readCSV(csvPath);
   rows.forEach((row, i) => {
-    const taskType = norm(row.modality) === 'see' ? 'see' : norm(row.modality) === 'do' ? 'do' : null;
+    const taskType = taskTypes.includes(norm(row.modality)) ? norm(row.modality) : null;
     const type = norm(row.type);
     if (!taskType || !['example', 'gold'].includes(type)) return; // 'na', 'confusing', etc.
     if (norm(row.disabled) === 'yes') return; // turned off in the editor or gallery
@@ -80,14 +81,14 @@ async function loadGoldStandards({ csvPath, activities, trainingDirs, requireFil
       primaryActivityReasoning: (row.pa_reasoning || '').trim(),
       interactingReasoning: (row.ai_reasoning || '').trim()
     };
-    const where = `gold_standards.csv row ${item.csvRow} (${type}, ${taskType}, ${item.videoFilename})`;
+    const where = `${path.basename(csvPath)} row ${item.csvRow} (${type}, ${taskType}, ${item.videoFilename})`;
 
     if (!activities[taskType].includes(item.primaryActivity)) {
       warn(`${where}: "${item.primaryActivity}" is not in the ${taskType} activity list; skipped`);
       return;
     }
-    if (!['yes', 'no'].includes(item.anyoneInteracting)) {
-      warn(`${where}: anyone_interacting must be yes/no; skipped`);
+    if (!['yes', 'no', ''].includes(item.anyoneInteracting)) {
+      warn(`${where}: anyone_interacting must be yes, no or empty; skipped`);
       return;
     }
     if (requireFiles && !videoExists(item.videoFilename, trainingDirs)) {
@@ -98,7 +99,7 @@ async function loadGoldStandards({ csvPath, activities, trainingDirs, requireFil
   });
 
   // Examples follow the 'order' column; rows without one keep CSV order at the end
-  for (const taskType of ['do', 'see']) {
+  for (const taskType of taskTypes) {
     result[taskType].examples.sort((a, b) =>
       (isNaN(a.order) ? Infinity : a.order) - (isNaN(b.order) ? Infinity : b.order) || a.csvRow - b.csvRow);
     console.log(`✓ ${taskType}: ${result[taskType].examples.length} examples, ${result[taskType].gold.length} gold standard clips`);
@@ -139,14 +140,15 @@ function practiceSet(goldPool, { annotatorName, taskType, attemptNumber, videosP
   return set;
 }
 
-// A clip is correct when both the primary activity and the interaction answer match
+// A clip is correct when both the primary activity and the interaction answer match (the interaction
+// answer counts as correct when the gold row leaves it empty)
 function grade(goldPool, responses) {
   const byFile = new Map(goldPool.map(g => [g.videoFilename, g]));
   const results = responses.map(r => {
     const gold = byFile.get(r.videoFilename);
     if (!gold) return null;
     const primaryCorrect = norm(r.primaryActivity) === gold.primaryActivity;
-    const interactingCorrect = norm(r.anyoneInteracting) === gold.anyoneInteracting;
+    const interactingCorrect = !gold.anyoneInteracting || norm(r.anyoneInteracting) === gold.anyoneInteracting;
     return {
       videoFilename: r.videoFilename,
       response: {
@@ -170,4 +172,16 @@ function grade(goldPool, responses) {
   return { results, nCorrect, nTotal: results.length, score: results.length ? nCorrect / results.length : 0 };
 }
 
-module.exports = { loadGoldStandards, practiceSet, grade, readCSV, readCSVWithHeader, writeCSVWithBackup };
+// Multiple-choice comprehension check: answers is { questionId: chosen option index }.
+// Returns null unless every question is answered.
+function gradeComprehension(questions, answers) {
+  if (!answers || questions.some(q => !Number.isInteger(answers[q.id]))) return null;
+  const results = questions.map(q => ({
+    id: q.id, question: q.question, options: q.options, chosen: answers[q.id], answer: q.answer,
+    correct: answers[q.id] === q.answer, explanation: q.explanation
+  }));
+  const nCorrect = results.filter(r => r.correct).length;
+  return { results, nCorrect, nTotal: results.length, score: results.length ? nCorrect / results.length : 1 };
+}
+
+module.exports = { loadGoldStandards, practiceSet, grade, gradeComprehension, readCSV, readCSVWithHeader, writeCSVWithBackup };

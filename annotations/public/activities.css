@@ -209,7 +209,7 @@ label input { margin-top: 4px; font-weight: 400; }
 .panel {
     flex: 0 1 440px;
     min-width: 340px;
-    height: var(--stage-h);
+    min-height: var(--stage-h);   /* grows when a long definition is shown, so the buttons stay inside the box */
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -386,6 +386,13 @@ label input { margin-top: 4px; font-weight: 400; }
     border-bottom: 2px solid transparent;
 }
 .tabs button[aria-selected=true] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.task-instructions {
+    margin: 8px 0 16px;
+    padding: 12px 14px;
+    border-left: 4px solid var(--accent);
+    border-radius: 6px;
+    background: #eef2ff;
+}
 .definitions dt { font-weight: 700; margin-top: 12px; }
 .definitions dd { margin: 2px 0 0; color: var(--muted); }
 

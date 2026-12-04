@@ -1,95 +1,470 @@
 {
-  "see": [
-    "crawling",
-    "walking",
-    "cleaning",
-    "cooking",
-    "conversing",
-    "getting dressed",
-    "eating/drinking",
-    "playing with nature",
-    "playing without toy",
-    "playing with pet",
-    "playing with toy",
-    "playing with household object",
-    "playing with instrument",
-    "dancing",
-    "drawing",
-    "reading time",
-    "screen time",
-    "other",
-    "no activity"
-  ],
   "do": [
-    "being moved around",
-    "crawling",
-    "walking",
-    "looking around",
-    "cleaning",
-    "cooking",
-    "eating/drinking",
-    "getting dressed",
     "reading time",
-    "playing with nature",
-    "playing without toy",
+    "drawing",
+    "eating/drinking",
+    "cooking",
+    "getting dressed",
+    "grooming",
+    "cleaning",
+    "playing with musical instrument",
     "playing with pet",
     "playing with toy",
-    "playing with household object",
-    "playing with instrument",
-    "dancing",
-    "drawing",
+    "playing with non-toy object",
+    "playing without object",
     "screen time",
-    "other",
-    "no activity"
+    "moving around",
+    "looking around"
   ],
-  "taskDescriptions": {
-    "do": "Choose the main activity that the child wearing the camera is DOING.",
-    "see": "Choose the main activity that the child wearing the camera is SEEING (usually something other people are doing in front of the child)."
-  },
+  "see": [
+    "reading time",
+    "drawing",
+    "eating/drinking",
+    "cooking",
+    "getting dressed",
+    "grooming",
+    "cleaning",
+    "dancing",
+    "playing with musical instrument",
+    "playing with pet",
+    "playing with toy",
+    "playing with non-toy object",
+    "screen time",
+    "other people moving around",
+    "no clear activity"
+  ],
   "definitions": {
     "do": {
-      "being moved around": "The child with the camera on is being carried, pushed in a stroller or cart, or otherwise moved by someone else. Choose this over \"looking around\" when the child is being moved.",
-      "crawling": "Moving on hands and knees (or scooting) along the floor. The camera view is usually low, close to the floor, and moving.",
-      "walking": "Moving on foot (walking, toddling, running, cruising along furniture) when moving is the main thing happening. If something more salient is going on, such as playing, code that instead.",
-      "looking around": "The child's gaze moves around the environment and nothing more salient is happening. Children are almost always looking around, so use this only when no other activity applies.",
-      "cleaning": "Tidying, wiping, sweeping, mopping, washing dishes, doing laundry, or putting things away.",
-      "cooking": "Preparing food: chopping, stirring, using the stove or oven, or assembling a meal. Eating the food is \"eating/drinking\".",
-      "eating/drinking": "Eating or drinking, including being fed, drinking from a cup or bottle, and meal or snack time at a table or high chair.",
-      "getting dressed": "Putting on or taking off clothes, shoes, hats, jackets, or diapers.",
-      "reading time": "Looking at a book and reading it, sometimes indicated by pointing at and naming pictures in a book or the presence of another person. This usually involves another person. Handling a book without reading it counts as playing with household object.",
-      "playing with nature": "Playing with or exploring natural things such as sand, dirt, water, leaves, sticks, plants, rocks, or snow. Usually includes children playing with plants.",
-      "playing without toy": "Playing that does not involve an object, such as peekaboo, tickling, chasing, rough-and-tumble, or clapping games.",
-      "playing with pet": "Petting, feeding, or playing with pets like dogs and cats.",
-      "playing with toy": "Playing with an object made to be a toy, such as blocks, dolls, balls, stuffed animals, toy vehicles, or puzzles.",
-      "playing with household object": "Playing with an everyday object that is not a toy, such as books, containers, utensils, boxes, remote controls, or keys.",
-      "playing with instrument": "Making sound or music with a musical instrument such as a piano, drum, or guitar.",
-      "dancing": "Moving rhythmically to music.",
-      "drawing": "Drawing, coloring, painting, or writing with markers, crayons, chalk, pencils, pens, or paint.",
-      "screen time": "Watching or using a screen such as a TV, phone, tablet, or computer.",
-      "other": "A clear activity that fits none of the categories above. Describe it in the text box that appears.",
-      "no activity": "No activity can be identified, for example because the view is blocked or the footage is too dark or blurry to tell."
+      "reading time": "The child looks at an open book: with someone (being read to, turning pages together, pointing at and naming pictures), or alone if the book is open and the child looks at its pages in a way that could be reading (turning the pages, looking at the pictures). A closed or upside-down book that the child chews, carries, bangs or flaps is \"playing with non-toy object\".",
+      "drawing": "The child draws, colors, paints or writes with crayons, markers, chalk, pens or paint, on any surface.",
+      "eating/drinking": "The child eats, drinks, feeds themselves or is fed, or has food or a drink in their hand or right in front of them on their own tray, plate or bowl (even if not eating right now), including snacks taken from a bag or pouch. At a shared table, only food on the child's own plate, bowl or spot right in front of them, within their reach, counts: serving dishes, other people's plates and food further along the table don't. Food the child is helping to prepare (sprinkling, stirring, pouring) is \"cooking\" unless it goes into the child's mouth. Food out of reach, empty dishes, toy food or other people eating don't count.",
+      "cooking": "The child prepares food or helps someone prepare it: chopping, stirring, pouring, sprinkling or adding toppings, using the stove or oven. Handling food while preparing it is cooking, not eating, unless the child puts it in their mouth.",
+      "getting dressed": "The child puts on or takes off clothes, shoes, hats or jackets, or has a diaper changed, alone or with help.",
+      "grooming": "The child is washed, bathed, has teeth or hair brushed, has hands and face wiped, or uses the potty; or brushes their own teeth or washes their own hands. Someone has to be doing it during the clip: just being in a bathroom doesn't count.",
+      "cleaning": "The child tidies: sweeps, mops or vacuums, puts things back where they belong (toys into a bin, clothes into a drawer), wipes a table, the floor or an object such as a toy, or washes dishes. Dropping toys into a bin or shape sorter as a game is play; opening a drawer without putting anything away is \"playing with non-toy object\"; wiping hands or a face is \"grooming\".",
+      "playing with musical instrument": "The child makes sound or music with an instrument such as a piano, drum, xylophone or shaker. Toy instruments count when used to make music.",
+      "playing with pet": "The child pets, strokes, feeds, holds or plays with a pet or other animal, for example throwing a ball for a dog. Only watching a pet, or a pet walking past, is \"looking around\".",
+      "playing with toy": "The child plays with a toy (blocks, dolls, balls, frisbees, toy cars, puzzles, play kitchens): their own hands move it (turn, shake, bang, stack, push, throw, put it in their mouth). Being on or at play equipment (trampoline, slide, swing, ride-on car, foam play couch, sandbox, water table) also counts. A playpen, crib, high chair or stroller isn't play equipment: the child has to be playing in it. A toy that just sits still in the child's hand, a toy that is only nearby or on the tray, or another child's play that the child only watches, doesn't count: that is \"looking around\".",
+      "playing with non-toy object": "The child plays with or explores something that isn't a toy, the same way as with a toy: their hands move it. For example containers (even with characters printed on them), boxes, keys, remote controls, parts of the house (drawers, cabinet doors, doors, light switches), or natural things such as sand, water, leaves, sticks or snow outside a sandbox or water table. Something that just sits still in the child's hand, or that they only carry, doesn't count. A phone, tablet or computer that is on is \"screen time\", not a non-toy object.",
+      "playing without object": "The child plays a game with someone that uses no object: peekaboo, tickling, chasing, hide-and-seek, clapping games. Talking or singing alone doesn't count.",
+      "screen time": "The child watches or uses a TV, phone, tablet or computer. If a screen that is on is in view and the child faces it, choose screen time, even if the screen is small, far away or held by someone else. It comes after the playing activities: if the child also eats, plays with a toy or an object, or does anything else above it in the list, choose that instead. Tapping or swiping a phone or tablet that is on is screen time, not \"playing with non-toy object\".",
+      "moving around": "The child moves or is moved from place to place (walking, crawling, being carried, pushed in a stroller or driven): you see the child cover ground, with the floor, furniture or doorways sliding past. A few steps, or crawling across a bed, counts. Being picked up or held in place, or swaying or turning in one spot, is not transition.",
+      "looking around": "The child looks at things around them and none of the activities above is happening, for example watching other people eat, cook, clean or play, or holding something still in their hand. An adult cleaning the child's toy while the child watches is looking around."
     },
     "see": {
-      "crawling": "Someone in view, such as a sibling or another baby, is crawling or scooting along the floor, and that is the main thing happening.",
-      "walking": "People in view are walking, toddling or running, and that movement is the main thing happening (for example, a caregiver walking ahead, or people passing by on a sidewalk). If they are doing something more salient, such as playing, code that instead.",
-      "cleaning": "Someone in view, or the child's own hands, is tidying, wiping, sweeping, mopping, washing dishes, doing laundry, or putting things away.",
-      "cooking": "Someone in view is preparing food: chopping, stirring, using the stove or oven, or assembling a meal. Seeing people eat the food is \"eating/drinking\".",
-      "conversing": "The child is attending to people talking (for example, an adult facing the child and talking to them, or adults talking to each other), with no more salient activity in view.",
-      "getting dressed": "Someone in view is putting on or taking off clothes, shoes, hats, jackets, or diapers. This includes the child being dressed or changed, when the hands doing it are in view.",
-      "eating/drinking": "Someone in view is eating or drinking, or the child is being fed (for example, a spoon or bottle coming toward the camera), or a meal or snack is laid out at the table or high chair.",
-      "playing with nature": "Someone in view, or the child's own hands, is playing with or exploring natural things such as sand, dirt, water, leaves, sticks, plants, rocks, or snow. This includes gardening.",
-      "playing without toy": "Someone in view is playing a game that does not involve an object, such as peekaboo, tickling, chasing, rough-and-tumble, or clapping games.",
-      "playing with pet": "Someone in view is petting, feeding, or playing with a pet like a dog or cat, or a pet is the main thing the child is watching.",
-      "playing with toy": "Someone in view, or the child's own hands, is playing with an object made to be a toy, such as blocks, dolls, balls, stuffed animals, toy vehicles, or puzzles.",
-      "playing with household object": "Someone in view, or the child's own hands, is playing with an everyday object that is not a toy, such as containers, utensils, boxes, remote controls, or keys.",
-      "playing with instrument": "Someone in view is making sound or music with a musical instrument such as a piano, drum, or guitar.",
-      "dancing": "Someone in view is moving rhythmically to music.",
-      "drawing": "Someone in view, or the child's own hands, is drawing, coloring, painting, or writing with markers, crayons, chalk, pencils, pens, or paint.",
-      "reading time": "A book is being read in view: someone is holding a book open toward the child, turning pages, or pointing at and naming pictures. Someone handling a book without reading it counts as playing with household object.",
-      "screen time": "A screen such as a TV, phone, tablet, or computer is showing something, and the child is watching it.",
-      "other": "A clear activity is happening in view that fits none of the categories above. Describe it in the text box that appears.",
-      "no activity": "Nothing identifiable is happening in view (an empty room, scenery passing by, etc.), or the footage is too dark or blurry to tell."
+      "reading time": "An open book is being read or looked at in view: someone reads a book with the child (holds it open toward the child, reads it aloud, turns its pages or points at pictures), or the child, alone, looks at the open pages in a way that could be reading (turning the pages, looking at the pictures). A closed, upside-down or carried book is \"playing with non-toy object\".",
+      "playing with musical instrument": "Anyone in view (including the child's own hands) makes music with an instrument, real or toy.",
+      "drawing": "Anyone in view draws, colors, paints or writes with crayons, markers, chalk, pens or paint.",
+      "screen time": "A TV, phone, tablet or computer screen that is on and showing something is in view, even if it is small, far away or at the edge of the view. It comes after the playing activities: if anyone in view eats, plays or does anything else above it in the list, choose that instead. A screen that is on while people just sit, stand or walk around is screen time. A phone held to someone's ear, or a screen that is off, doesn't count.",
+      "eating/drinking": "Someone in view eats or drinks, the child is fed, a meal is laid out at the table or high chair, or food or a drink is in the child's hands or right in front of the child. Empty dishes, toy food and food on a counter don't count.",
+      "cooking": "Someone in view prepares food: chopping, stirring, pouring, using the stove or oven.",
+      "getting dressed": "Anyone in view puts on or takes off clothes, shoes, hats, jackets or a diaper, on themselves or on someone else (including the child).",
+      "grooming": "Someone in view, or the child, is washed, bathed, has teeth or hair brushed, has hands and face wiped, or uses the potty, during the clip. Wiping a table is \"cleaning\"; clothes and diapers are \"getting dressed\".",
+      "cleaning": "Anyone in view tidies: sweeps, mops or vacuums, puts things back where they belong (toys into a bin, groceries or clothes into a cabinet, drawer or washer), washes dishes, or wipes a table, the floor or an object such as a toy. Dropping toys into a bin as a game is play; opening a drawer without putting anything away isn't cleaning; wiping a person is \"grooming\"; a messy room or cleaning supplies don't count. Someone walking around while vacuuming or sweeping is cleaning. Just carrying a vacuum or broom somewhere without using it isn't cleaning: that is \"other people moving around\".",
+      "playing with pet": "Someone in view pets, feeds or plays with a pet, or a pet is what the child looks at for most of the clip, even if it is small or far away. A pet walking past isn't enough.",
+      "dancing": "Someone in view moves rhythmically to music.",
+      "playing with toy": "Anyone in view (including the child's own hands) plays with a toy (blocks, dolls, balls, frisbees, toy cars, puzzles, play kitchens): their hands move it (turn, shake, stack, push, throw). Being on or at play equipment (trampoline, slide, swing, ride-on car, foam play couch, sandbox, water table) also counts. Toys lying around that nobody plays with, or a toy someone just holds still, don't count.",
+      "playing with non-toy object": "Anyone in view plays with or explores something that isn't a toy, the same way as with a toy: their hands move it. For example containers (even with characters printed on them), utensils, boxes, keys, or natural things such as sand, water, leaves or plants outside a sandbox or water table. Something just held still or carried doesn't count. A phone, tablet or computer that is on is \"screen time\", not a non-toy object.",
+      "other people moving around": "Someone in view, other than the child, goes from one place to another without doing any activity above: walking or running across the room, walking ahead on a path, coming down the stairs, walking into or out of view, or carrying things or a child somewhere. Walking while doing an activity above (vacuuming, putting laundry away) is that activity; just carrying a vacuum or broom from one place to another is moving around. It counts even if it is brief: a few steps at any point in the clip are enough, even if everyone stands still the rest of the time. Staying in one spot while shifting weight, turning, bending down, reaching or gesturing isn't moving around. The child's own view moving (being carried, pushed or driven) doesn't count on its own.",
+      "no clear activity": "Nothing above is happening in view, and everyone in view stays in place for the whole clip: an empty room, scenery passing by, people sitting, standing or talking (even while shifting their weight, turning, bending down or gesturing), toys or dishes lying around unused, or footage too dark or blurry to tell. If anyone in view takes even a few steps to another spot, walks into or out of view, or carries something somewhere, choose \"other people moving around\"; if the child's own hands play with a toy, choose \"playing with toy\"."
     }
   },
-  "anyoneInteracting": "Answer \"yes\" if another person actively engages with the child during the clip: talking to them, touching, holding, or moving them, pointing things out, handing them objects, making eye contact, or responding to the child. Someone merely being present does not count."
+  "shortDefinitions": {
+    "do": {
+      "reading time": "Looking at an open book’s pages, with someone or alone.",
+      "drawing": "Drawing, coloring, painting or writing.",
+      "eating/drinking": "Eating, drinking, being fed, or food on the child's own tray, plate or spot.",
+      "cooking": "Preparing food, or helping to (e.g. sprinkling cheese).",
+      "getting dressed": "Clothes, shoes or a diaper going on or off.",
+      "grooming": "Being washed, brushed or wiped clean, or using the potty.",
+      "cleaning": "Tidying: sweeping, putting things away, wiping a table, floor or toy, washing dishes.",
+      "playing with musical instrument": "Making music with an instrument, real or toy.",
+      "playing with pet": "Petting, feeding or playing with a pet or other animal.",
+      "playing with toy": "The child’s hands move a toy, or the child is on or at play equipment.",
+      "playing with non-toy object": "Moving or exploring an everyday object (including a closed book), a drawer or door, or a natural thing.",
+      "playing without object": "A game with someone and no object, like peekaboo.",
+      "screen time": "Watching or using a TV, phone, tablet or computer; a screen that's on and in view counts.",
+      "moving around": "Moving or being moved to another place: the floor or room slides past.",
+      "looking around": "None of the above: looking around, or holding something still."
+    },
+    "see": {
+      "reading time": "An open book is read with the child, or the child looks at its pages.",
+      "playing with musical instrument": "Anyone in view makes music with an instrument.",
+      "drawing": "Anyone in view draws, colors, paints or writes.",
+      "screen time": "A TV, phone, tablet or computer that's on and in view, even small or far away.",
+      "eating/drinking": "Someone eats or drinks, or food is in front of the child.",
+      "cooking": "Someone in view prepares food.",
+      "getting dressed": "Clothes, shoes or a diaper go on or off.",
+      "grooming": "Someone is washed, brushed, wiped clean or uses the potty.",
+      "cleaning": "Sweeping, putting things away, wiping a table, floor or object, washing dishes.",
+      "playing with pet": "Someone plays with a pet, or the child watches one.",
+      "dancing": "Someone in view dances to music.",
+      "playing with toy": "Anyone in view plays with a toy or on or at play equipment.",
+      "playing with non-toy object": "Anyone in view plays with an everyday object (including a closed book) or natural thing.",
+      "other people moving around": "Someone in view walks, runs or carries things somewhere, even for a few steps.",
+      "no clear activity": "Nothing above is happening, and everyone in view stays in place."
+    }
+  },
+  "taskDescriptions": {
+    "do": "Choose the activity the child wearing the camera is DOING. Only what that child does counts: what other people do, or objects that are just nearby, don't count unless the child is doing it with them. The list is in priority order: go down it from the top and choose the FIRST activity that matches, even if one further down fits better.",
+    "see": "Choose the activity the child wearing the camera is SEEING, including what the child's own hands are doing. The list is in priority order: go down it from the top and choose the FIRST activity that is happening anywhere in view. Priority beats closeness: an activity higher in the list wins even if a lower one is happening right in front of the camera."
+  },
+  "taskInstructions": {
+    "do": "Choose the activity the child wearing the camera is DOING. Only what that child does counts: what other people do, or objects that are just nearby, don't count unless the child is doing it with them. The list is in priority order: go down it from the top and choose the FIRST activity that matches, even if one further down fits better.",
+    "see": "Choose the activity the child wearing the camera is SEEING, including what the child's own hands are doing. The list is in priority order: go down it from the top and choose the FIRST activity that is happening anywhere in view. Priority beats closeness: an activity higher in the list wins even if a lower one is happening right in front of the camera."
+  },
+  "anyoneInteracting": "Answer \"yes\" if another person actively engages with the child during the clip: touching, holding, carrying or moving them, talking to them, smiling or waving at them, pointing things out, handing them objects, playing with them, or responding to the child. Someone merely being present, or only looking toward the child, is \"no\".\n\nYes: a parent across the table looking at the child and reaching into their plate; the child on a parent's lap or being carried; an adult with their hands in the same play dough; a sibling dancing right in front of the child; a parent waving or smiling at the child from across the room.\n\nNo: a parent cooking or washing dishes with their back to the child; a person walking through the background; a sibling next to the child but turned away with their own book; only the child's own hands playing; an empty room; another child playing on their own alongside the child.\n\nFace to face: someone who looks at the child and talks, smiles, waves or gestures toward them is \"yes\" even without touching. A look or glance toward the camera on its own, without doing anything toward the child, is \"no\". Someone at the same table looking at their own plate, phone or another person is \"no\". The clips have no sound: someone up close, facing the camera with their mouth moving, counts as talking to the child.\n\nHolding: being held, carried or on a lap is \"yes\" even if you only see an arm or hand around the child, a torso, a chin from below, or the view moving along at an adult's height.\n\nBrief counts: even a 1-2 second smile, wave, touch or word aimed at the child is \"yes\".\n\nFood: spooning or handing food to the child is \"yes\"; adults eating their own food is \"no\".\n\nMoving the child: being carried, on a lap or hip, or pushed in a stroller is \"yes\", even if the person ignores the child otherwise. Count holding only if you see an arm, hand or torso, or the view moves along at an adult's height.\n\nOther children: another child who looks at and talks to the child, hands them things or plays with them is \"yes\". Another child playing alongside (at the same table or water table) without engaging the child is \"no\".\n\nNobody there: if no person and no holding is visible, the answer is \"no\".",
+  "comprehension": {
+    "do": [
+      {
+        "id": "do7",
+        "question": "A plate of crackers is on the child's own high-chair tray. The child isn't eating at the moment and is looking at the dog.",
+        "options": [
+          "looking around",
+          "playing with toy",
+          "eating/drinking"
+        ],
+        "answer": 2,
+        "explanation": "Food on the child's own tray, plate or bowl counts as \"eating/drinking\" even when the child isn't eating at that moment."
+      },
+      {
+        "id": "do8",
+        "question": "The child bangs on a toy xylophone with a mallet to make sounds.",
+        "options": [
+          "playing with musical instrument",
+          "playing with non-toy object",
+          "playing with toy"
+        ],
+        "answer": 0,
+        "explanation": "Any instrument used to make music, toy or real, is \"playing with musical instrument\", which comes before \"playing with toy\"."
+      },
+      {
+        "id": "do9",
+        "question": "A parent changes the child's diaper on a changing table.",
+        "options": [
+          "grooming",
+          "getting dressed",
+          "cleaning"
+        ],
+        "answer": 1,
+        "explanation": "Diaper changes, like putting on or taking off clothes, are \"getting dressed\", not grooming."
+      },
+      {
+        "id": "do16",
+        "question": "The child sits on the floor with a toy block in one hand. The block stays still in their hand while they watch their sister dance across the room.",
+        "options": [
+          "playing with toy",
+          "looking around",
+          "moving around"
+        ],
+        "answer": 1,
+        "explanation": "Holding isn't playing: the child's hands have to move the toy. A toy that just sits in their hand while they watch someone else is \"looking around\"."
+      },
+      {
+        "id": "do11",
+        "question": "The child holds a closed board book, chews on its corner and waves it around. Nobody opens it or reads it.",
+        "options": [
+          "playing with toy",
+          "playing with non-toy object",
+          "reading time"
+        ],
+        "answer": 1,
+        "explanation": "A closed or upside-down book that the child chews, carries or flaps is \"playing with non-toy object\". Reading time needs an open book whose pages the child looks at."
+      },
+      {
+        "id": "do12",
+        "question": "Remember the list is ranked. The child plays with toy blocks on the floor for most of the clip. Their own plate of crackers is beside them and they eat one cracker.",
+        "options": [
+          "playing with toy",
+          "eating/drinking",
+          "looking around"
+        ],
+        "answer": 1,
+        "explanation": "Go down the list and choose the first activity that matches, not the one that fits best. Eating happens and comes before \"playing with toy\", so it wins."
+      },
+      {
+        "id": "do13",
+        "question": "The child stands at the kitchen counter with a parent and sprinkles grated cheese onto a tray of vegetables with their hand.",
+        "options": [
+          "eating/drinking",
+          "cooking",
+          "playing with non-toy object"
+        ],
+        "answer": 1,
+        "explanation": "Helping prepare food is \"cooking\". Handling food while preparing it isn't eating unless it goes into the child's mouth."
+      },
+      {
+        "id": "do14",
+        "question": "An adult wipes the child's toy car with a tissue while the child sits and watches.",
+        "options": [
+          "cleaning",
+          "playing with toy",
+          "looking around"
+        ],
+        "answer": 2,
+        "explanation": "Doing is only what the child wearing the camera does. The adult is cleaning; the child only watches, so \"looking around\"."
+      },
+      {
+        "id": "do15",
+        "question": "A TV across the room is on, showing a cartoon. The child sits on the couch facing it, holding a stuffed animal.",
+        "options": [
+          "playing with toy",
+          "screen time",
+          "looking around"
+        ],
+        "answer": 1,
+        "explanation": "A screen that is on and in view, with the child facing it, is \"screen time\". Just holding a toy isn't playing, so nothing higher in the list is happening."
+      },
+      {
+        "id": "int1",
+        "question": "Is anyone interacting with the child? The child sits on a parent's lap; you only see the parent's arm around the child.",
+        "options": [
+          "yes",
+          "no"
+        ],
+        "answer": 0,
+        "explanation": "Being held or on a lap is interacting, even if you only see an arm around the child."
+      },
+      {
+        "id": "int7",
+        "question": "Is anyone interacting with the child? A parent cooking at the stove turns, smiles and waves at the child for a second, then goes back to cooking.",
+        "options": [
+          "yes",
+          "no"
+        ],
+        "answer": 0,
+        "explanation": "Brief engagement counts: even a 1-2 second smile or wave aimed at the child is interacting."
+      },
+      {
+        "id": "int6",
+        "question": "Is anyone interacting with the child? In front of the child, an older sibling and a parent play a game together; neither looks at, touches or plays with the child.",
+        "options": [
+          "yes",
+          "no"
+        ],
+        "answer": 1,
+        "explanation": "People interacting with each other doesn't count: someone has to engage the child wearing the camera."
+      }
+    ],
+    "see": [
+      {
+        "id": "see1",
+        "question": "The child is crawling across the floor and sees their sister stacking blocks in front of them.",
+        "options": [
+          "playing with toy",
+          "playing with non-toy object",
+          "no clear activity"
+        ],
+        "answer": 0,
+        "explanation": "Seeing is about what happens in view: someone in view is playing with a toy, so \"playing with toy\"."
+      },
+      {
+        "id": "see16",
+        "question": "Two adults stand in the yard talking. They shift their weight, turn and gesture, and one bends down toward the child, but neither takes a step anywhere. Nothing else is happening.",
+        "options": [
+          "other people moving around",
+          "no clear activity",
+          "playing with toy"
+        ],
+        "answer": 1,
+        "explanation": "Everyone stays in place, so this is \"no clear activity\". Shifting, turning, bending and gesturing in one spot isn't moving around."
+      },
+      {
+        "id": "see9",
+        "question": "Toys are scattered across the floor in front of the child, but nobody is touching them.",
+        "options": [
+          "cleaning",
+          "playing with toy",
+          "no clear activity"
+        ],
+        "answer": 2,
+        "explanation": "An activity has to be happening: toys lying around with nobody playing with them are \"no clear activity\"."
+      },
+      {
+        "id": "see17",
+        "question": "Two adults stand in the yard talking for most of the clip. Near the end, one of them walks a few steps over to the gate. Nothing else is happening.",
+        "options": [
+          "no clear activity",
+          "other people moving around",
+          "cleaning"
+        ],
+        "answer": 1,
+        "explanation": "Someone walks to another spot, so this is \"other people moving around\". A few steps at any point in the clip are enough, even if people stand still the rest of the time."
+      },
+      {
+        "id": "see12",
+        "question": "The child's own hands hold a closed picture book and bang it on the floor. Nobody opens it or reads it.",
+        "options": [
+          "playing with non-toy object",
+          "no clear activity",
+          "reading time"
+        ],
+        "answer": 0,
+        "explanation": "Reading time needs an open book being shown or read to the child. A closed, upside-down or carried book that someone bangs, chews or flaps is \"playing with non-toy object\"."
+      },
+      {
+        "id": "see13",
+        "question": "Remember the list is ranked. Right in front of the camera the child's own hands play with a doll; across the room, dad plays fetch with the dog.",
+        "options": [
+          "playing with toy",
+          "playing with pet",
+          "other people moving around"
+        ],
+        "answer": 1,
+        "explanation": "Choose the first activity in the list that is happening anywhere in view. \"Playing with pet\" comes before \"playing with toy\", even though the doll is closer."
+      },
+      {
+        "id": "see18",
+        "question": "Remember the list is ranked. A TV across the room is on, showing a cartoon. Right in front of the camera, the child's own hands stack toy blocks.",
+        "options": [
+          "screen time",
+          "playing with toy",
+          "no clear activity"
+        ],
+        "answer": 1,
+        "explanation": "\"Playing with toy\" comes before \"screen time\" in the list, so when anyone in view plays, that wins over a screen that is on. Screen time is the answer when a screen is on and nothing above it is happening."
+      },
+      {
+        "id": "see15",
+        "question": "The child sits alone on the floor with an open picture book on their lap, turning the pages and looking at the pictures.",
+        "options": [
+          "reading time",
+          "playing with non-toy object",
+          "no clear activity"
+        ],
+        "answer": 0,
+        "explanation": "An open book whose pages the child looks at, as if reading, is \"reading time\", even with nobody else there. A closed book that is banged or chewed would be \"playing with non-toy object\"."
+      },
+      {
+        "id": "int1",
+        "question": "Is anyone interacting with the child? The child sits on a parent's lap; you only see the parent's arm around the child.",
+        "options": [
+          "yes",
+          "no"
+        ],
+        "answer": 0,
+        "explanation": "Being held or on a lap is interacting, even if you only see an arm around the child."
+      },
+      {
+        "id": "int2",
+        "question": "Is anyone interacting with the child? A parent washes dishes at the sink with their back to the child.",
+        "options": [
+          "yes",
+          "no"
+        ],
+        "answer": 1,
+        "explanation": "Someone busy with their own task and turned away from the child is not engaging with the child."
+      },
+      {
+        "id": "int7",
+        "question": "Is anyone interacting with the child? A parent cooking at the stove turns, smiles and waves at the child for a second, then goes back to cooking.",
+        "options": [
+          "yes",
+          "no"
+        ],
+        "answer": 0,
+        "explanation": "Brief engagement counts: even a 1-2 second smile or wave aimed at the child is interacting."
+      },
+      {
+        "id": "int6",
+        "question": "Is anyone interacting with the child? In front of the child, an older sibling and a parent play a game together; neither looks at, touches or plays with the child.",
+        "options": [
+          "yes",
+          "no"
+        ],
+        "answer": 1,
+        "explanation": "People interacting with each other doesn't count: someone has to engage the child wearing the camera."
+      }
+    ]
+  },
+  "panelReminders": {
+    "do": [
+      "The list is **ranked**: go down it from the top and choose the **first** activity that matches, not the closest or best match.",
+      "Only what the **child wearing the camera** does counts, not what other people do.",
+      "A screen that is **on and in view** and the child faces it? Choose **screen time**, unless the child is doing something **higher in the list** (eating, playing and the rest)."
+    ],
+    "see": [
+      "The list is **ranked**: go down it from the top and choose the **first** activity happening anywhere in view, not the closest or best match.",
+      "A TV, phone, tablet or computer that is **on and in view**, even small or far away, is **screen time**, unless something **higher in the list** (eating, playing and the rest) is happening.",
+      "**Other people moving around** or **no clear activity**? If anyone in view takes even **a few steps** to another spot at any point, it's moving around. If everyone **stays in place** (sitting, standing, talking, gesturing), it's no clear activity."
+    ]
+  },
+  "confusions": {
+    "do": [
+      [
+        "Playing with toy or non-toy object vs. looking around",
+        "It's **playing** when the child's own hands move the object (turn, shake, bang, push, throw, put it in their mouth), or when the child is on or at play equipment. A toy that **just sits still** in the child's hand, or a toy that is only nearby, is **looking around**. Watching another child play is also looking around."
+      ],
+      [
+        "Playing with toy vs. playing with non-toy object",
+        "Is the thing **made to be a toy**? Blocks, dolls, balls and toy cars are toys. Containers, boxes, keys, remote controls, drawers, doors, closed books, sand, water and leaves are **non-toy objects**. Anything used to make music, toy or real, is **playing with musical instrument**."
+      ],
+      [
+        "Moving around vs. looking around",
+        "**Moving around** means the child **covers ground**: walking, crawling, being carried, pushed or driven, with the floor, furniture or doorways sliding past, so the child ends up somewhere else. A few steps count. If the child **stays in the same spot** while turning their head, swaying, or being picked up or held, it's **looking around**, however much the view moves."
+      ],
+      [
+        "Moving around vs. playing",
+        "Pushing a ride-on or push toy across the room is **playing with toy**, because playing comes higher in the list. **Just carrying** something while walking is **moving around**."
+      ],
+      [
+        "Eating/drinking vs. looking around",
+        "Food or a drink **in the child's hand** or on the child's **own tray, plate or bowl, within reach**, is **eating/drinking**, even if the child isn't eating right now. Watching someone else eat, food out of reach, food on other people's plates, or empty dishes is **looking around**."
+      ],
+      [
+        "Eating/drinking vs. cooking",
+        "Handling food while **preparing** it (stirring, pouring, sprinkling, cutting) is **cooking**, unless the food goes into the child's mouth."
+      ],
+      [
+        "Getting dressed vs. grooming vs. cleaning",
+        "Clothes, shoes, hats or a **diaper**: **getting dressed**. Washing, wiping or brushing **a person** (hands, face, teeth, hair, a bath, the potty): **grooming**. Wiping or tidying **a table, the floor or an object**: **cleaning**."
+      ],
+      [
+        "Reading time vs. playing with non-toy object",
+        "An **open** book whose pages are looked at is **reading time**. A **closed** or upside-down book that the child chews, carries, bangs or flaps is **playing with non-toy object**."
+      ],
+      [
+        "Screen time vs. playing with non-toy object",
+        "A phone, tablet or computer that is **on** is **screen time**, even when the child taps or holds it. A phone or tablet that is **off** is a non-toy object."
+      ],
+      [
+        "Playing with pet vs. looking around",
+        "The child has to **touch, feed or play with** the animal for **playing with pet**. Only watching a pet, or a pet walking past, is **looking around**."
+      ]
+    ],
+    "see": [
+      [
+        "Playing with toy or non-toy object vs. no clear activity",
+        "Someone in view, **including the child's own hands**, has to move the object (turn, shake, stack, push, throw), or be on or at play equipment. **Toys lying around** that nobody plays with, or a toy someone **just holds still**, don't count: that is **no clear activity** if nothing else is happening."
+      ],
+      [
+        "Playing with toy vs. playing with non-toy object",
+        "Is the thing **made to be a toy**? Containers, utensils, boxes, keys, closed books, sand, water, leaves and plants are **non-toy objects**. Anything used to make music is **playing with musical instrument**."
+      ],
+      [
+        "Other people moving around vs. no clear activity",
+        "If anyone in view (not the child wearing the camera, not a pet) takes **even a few steps** to another spot, walks into or out of view, or carries something somewhere, **at any point** in the clip, it's **other people moving around**. If everyone **stays in place** the whole clip (sitting, standing, talking, turning, bending down, gesturing), it's **no clear activity**. The camera's own view moving because the child is carried doesn't count."
+      ],
+      [
+        "Screen time vs. other people moving around or no clear activity",
+        "A TV, phone, tablet or computer screen that is **on**, **anywhere in view**, even small, far away or at the edge, is **screen time**, even while people walk past or just sit. A screen that is off, or a phone held to someone's ear, doesn't count."
+      ],
+      [
+        "Eating/drinking vs. no clear activity",
+        "Someone eating or drinking, the child being fed, a **meal laid out** at the table or high chair, or food **in or right in front of the child**, is **eating/drinking**. Empty dishes, toy food and food sitting on a counter are not."
+      ],
+      [
+        "Cleaning vs. other people moving around",
+        "Someone walking around while **vacuuming, sweeping or putting things away** is **cleaning**. Just **carrying** a vacuum or broom somewhere without using it is **other people moving around**."
+      ],
+      [
+        "Getting dressed vs. grooming vs. cleaning",
+        "Clothes, shoes or a **diaper**: **getting dressed**. Washing, wiping or brushing **a person**: **grooming**. Wiping **a table, the floor or an object**: **cleaning**."
+      ],
+      [
+        "Playing with pet vs. no clear activity",
+        "Someone pets, feeds or plays with a pet, or the child looks at a pet for **most of the clip**: **playing with pet**. A pet just **walking past** isn't enough."
+      ]
+    ]
+  }
 }

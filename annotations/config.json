@@ -1,24 +1,30 @@
 {
+  "batch": "v2-pilotb",
   "auth": {
-    "mode": "accounts"
+    "mode": "prolific",
+    "prolificRequiresLogin": true
   },
   "assignment": {
     "videosPerCoder": 50,
-    "ratingsPerClip": 5
+    "ratingsPerClip": 1000,
+    "sameClipsWithinTask": true
   },
   "training": {
     "maxAttempts": 3,
     "videosPerAttempt": 5,
-    "passThreshold": 0.75
+    "passThreshold": 0.8,
+    "comprehensionPassThreshold": 0.9166666666666666
   },
   "videos": {
     "mainDir": "clips",
-    "mainListFile": "clips/main_clips.csv",
+    "mainListFile": "clips/v2_pilota_clips.csv",
     "trainingDirs": [
       "clips"
     ]
   },
+  "attentionChecks": {},
   "test": {
     "fakeVideoCount": 12
-  }
+  },
+  "assignTask": true
 }

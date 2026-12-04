@@ -27,7 +27,7 @@ start() {
     sleep 3
   fi
   if running $APP_SESSION; then echo "Site already running"; else
-    tmux new-session -d -s $APP_SESSION "cd '$APP_DIR' && node server.js ${SERVER_FLAGS:-} 2>&1 | tee -a '$APP_DIR/logs/server.log'"
+    tmux new-session -d -s $APP_SESSION "cd '$APP_DIR' && scripts/start.sh ${SERVER_FLAGS:-} 2>&1 | tee -a '$APP_DIR/logs/server.log'"
     echo "Started site on port ${PORT:-3000} (tmux: $APP_SESSION)"
   fi
 }
